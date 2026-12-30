@@ -21,6 +21,7 @@ Evaluated strictly byte-by-byte on the canonical **TinyStoriesV2-GPT4** split (`
 | — | `8.000000` | — | — | — | Uniform over 256 bytes (reference) | — | — |
 | **0** | **`1.947103`** | 199 KB | 7.0 KB | 84.9 KB/s | Pure-Python interpolated Order-3 Byte N-gram | `@qianlihuang` | [`000`](records/000_baseline_ngram3.json) |
 | **1** | **`1.094226`** | 31.64 MiB | 5.05 KiB | 26.6 KB/s | Order-14 byte PPM with update exclusion and per-order discounts (81 lines) | `@qianlihuang` | [`001`](records/001_byte_ppm.json) |
+| **3** | **`0.889244`** | 49.05 MiB | 48.34 KiB | 6.7 KB/s | Byte PPM + IMKN word and class 5-grams with story openings, dialogue and class-based punctuation | `@muma378`, `@qianlihuang` | [`003`](records/003_story_context.json) |
 
 *Neural Transformer reference lines (1M / 10M GPT trained strictly on the same `data/train.txt`) coming soon — PRs adding reproducible reference measurements are welcome.*
 

@@ -1,0 +1,33 @@
+{
+  "benchmark": "hl-lm-v0.1",
+  "train_sha256": "7bc61aec2c77609cce89c5c50b246f433f0f98ac8457aa0e929b3d7f49c9c1b3",
+  "val_sha256": "d7998c8fdf77d5e9c56ccc1245bc11be2761db70ac3b5c80c546227340c8df0e",
+  "model": "hl_lm.model:HLLM",
+  "val_bpb": 0.889244,
+  "val_total_bits": 718215.81,
+  "val_stories": 1000,
+  "val_bytes": 807670,
+  "train_stories": 25000,
+  "train_bytes": 19972742,
+  "train_seconds": 157.811,
+  "eval_seconds": 120.299,
+  "eval_bytes_per_sec": 6713.8,
+  "artifact_bytes": 51435157,
+  "code_bytes": 49496,
+  "python": "3.11.2",
+  "machine": "Linux x86_64",
+  "samples": [
+    {
+      "prompt": "Once upon a time, there was a little girl named Lily who ",
+      "output": "Once upon a time, there was a little girl named Lily who was very adventurous. One day, she saw a big ball in the water. The dog was very adventurous. He loved to go to the park. They were very happy to meet the bird and the bird were ve"
+    },
+    {
+      "prompt": "One day, a small dog found a shiny red ball in the park. ",
+      "output": "One day, a small dog found a shiny red ball in the park. He saw a big tree. He wanted to share shiny red jacket. He wanted to see a stared, they took the bird home. The bug decided, a shared of going and never got to share the great stop"
+    },
+    {
+      "prompt": "Tom looked at his mom and asked, \"Can we ",
+      "output": "Tom looked at his mom and asked, \"Can we go in a bin. She wanted to help her mom. She wanted to have what we do, because it could do many things. She wanted to have what we think that I have done it more space for me?\" To"
+    }
+  ]
+}
