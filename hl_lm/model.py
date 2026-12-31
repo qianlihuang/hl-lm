@@ -1,5 +1,6 @@
 """A word and separator model with causal byte backoff. Optional Cython acceleration."""
 import lzma
+import os
 import pickle
 import re
 from collections import Counter, defaultdict
@@ -9,11 +10,27 @@ from ._runs import UNK, BOS, SPACE, columns, next_run
 from ._tables import pack, unpack
 from .interface import BaseHLLM
 
-START = (BOS,) * 6
+# Record 7 used a 6-token window. Window 8 keeps distance-7 cues such as the
+# `girl` in `... girl named Lily who was sad. `. Set HL_LM_WINDOW=6 to ablate.
+WINDOW = int(os.environ.get("HL_LM_WINDOW", "8"))
+if WINDOW < 6:
+    raise ValueError("HL_LM_WINDOW must be at least 6")
+START = (BOS,) * WINDOW
 # Minimum count, log-lift weight and prior for the two distances, word pair
 # and its class fallback. Both pair rows use the same smoothing.
 SKIP_PARAMS = ((4, 0.15, 100), (4, 0.17, 100), (3, 0.075, 8), (3, 0.075, 8))
-FORMAT = b"HL-LM-runs-4\0"
+FORMAT = b"HL-LM-runs-4-introhist\0"
+MALE_PRON = frozenset({b"he", b"him", b"his"})
+FEMALE_PRON = frozenset({b"she", b"her", b"hers"})
+PRONOUNS = MALE_PRON | FEMALE_PRON
+INTRO = frozenset({b"named", b"called"})
+AGREE_SCALE = 0.62
+AGREE_RECENT = 0.38
+# Family titles are weak in mixed-child stories, so keep a closed class.
+FAMILY = {
+    b"mom": -1, b"mommy": -1, b"mother": -1, b"mum": -1,
+    b"dad": 1, b"daddy": 1, b"father": 1,
+}
 
 
 def _classes(sequences, first, size):
@@ -211,7 +228,215 @@ def _fit(stories):
             h = (h + bytes([b]))[-8:]
     byte_table = {h: dict(sorted(row.items())) for h, row in sorted(chars.items())
                   if len(h) <= 5 or sum(row.values()) > 1}
-    return tokens, groups, alias, names, topics, skips, register, burst, models, byte_table
+    intro = _intro_tables(seqs, tokens, names, ids)
+    entities = _learn_entities(seqs, tokens, names)
+    return tokens, groups, alias, names, topics, skips, register, burst, models, byte_table, intro, entities
+
+
+def _intro_tables(seqs, tokens, names, ids):
+    """Fit name distributions after introduction cues. No hand-listed sample names."""
+    named = ids.get(b'named', UNK)
+    called = ids.get(b'called', UNK)
+    name = ids.get(b'name', UNK)
+    is_id = ids.get(b'is', UNK)
+    copula = {ids.get(w, UNK) for w in (b'was', b'is', b'be', b'been', b'being')}
+    copula.discard(UNK)
+    name_ids = set(names)
+    title_ids = {i for i, w in enumerate(tokens)
+                 if i >= 3 and w and w.isalpha() and w.istitle() and w != b'I'}
+    named_counts, named_n = defaultdict(Counter), Counter()
+    called_counts, called_n, called_hit = defaultdict(Counter), Counter(), Counter()
+    name_is_counts, name_is_n, name_is_hit = Counter(), 0, 0
+    for seq in seqs:
+        words = [w for w in seq if w != SPACE]
+        for i, w in enumerate(words):
+            if i == 0 or w == UNK:
+                continue
+            prev = words[i - 1]
+            left = words[i - 2] if i >= 2 else BOS
+            interesting = w in name_ids or w in title_ids
+            if prev == named:
+                named_n[left] += 1
+                named_n[0] += 1
+                if interesting:
+                    named_counts[left][w] += 1
+                    named_counts[0][w] += 1
+            elif prev == called:
+                ctx = left
+                if ctx in copula and i >= 3:
+                    ctx = words[i - 3]
+                called_n[ctx] += 1
+                if interesting:
+                    called_hit[ctx] += 1
+                    called_counts[ctx][w] += 1
+            elif prev == is_id and left == name:
+                name_is_n += 1
+                if interesting:
+                    name_is_hit += 1
+                    name_is_counts[w] += 1
+
+    def normalize(counter):
+        total = sum(counter.values())
+        if not total:
+            return {}
+        return {w: c / total for w, c in sorted(counter.items())}
+
+    named_dist = {}
+    for left, n in named_n.items():
+        if left and n < 8:
+            continue
+        row = normalize(named_counts[left])
+        if row:
+            named_dist[left] = row
+    called_dist = {}
+    for ctx, n in called_n.items():
+        if n >= 12 and called_hit[ctx] / n >= 0.75 and called_counts[ctx]:
+            called_dist[ctx] = normalize(called_counts[ctx])
+    name_is_dist = {}
+    if name_is_n >= 8 and name_is_hit / name_is_n >= 0.7:
+        name_is_dist = normalize(name_is_counts)
+    return {
+        'named_id': named,
+        'called_id': called,
+        'name_id': name,
+        'is_id': is_id,
+        'copula': tuple(sorted(copula)),
+        'named': named_dist,
+        'called': called_dist,
+        'name_is': name_is_dist,
+    }
+
+
+def _token_gender(token, spell_gender):
+    if not token:
+        return 0
+    return spell_gender.get(token) or spell_gender.get(token.lower(), 0)
+
+
+def _learn_entities(seqs, tokens, names):
+    """Learn story cues and pronoun lifts from training stories only."""
+    name_spells = {tokens[i] for i in names}
+    votes = defaultdict(lambda: [0, 0])
+    person = Counter()
+    initial = defaultdict(lambda: [0, 0])
+    for seq in seqs:
+        recent = []
+        fresh = True
+        prev = b""
+        pending_initial = None
+        for w in seq:
+            tok = tokens[w] if 0 <= w < len(tokens) and tokens[w] else b""
+            if tok.isalpha():
+                low = tok.lower()
+                key = tok if tok in name_spells else low
+                if prev.lower() == b"little":
+                    person[low] += 1
+                if low in PRONOUNS:
+                    gender = 1 if low in MALE_PRON else -1
+                    for spell in recent[-8:]:
+                        votes[spell][0 if gender > 0 else 1] += 1
+                    if pending_initial is not None:
+                        initial[pending_initial][0 if gender > 0 else 1] += 1
+                        pending_initial = None
+                elif fresh:
+                    pending_initial = low
+                if low == b"named" and recent:
+                    person[recent[-1].lower()] += 1
+                recent.append(key)
+                fresh = False
+                prev = tok
+            elif tok and any(c in tok for c in b".!?\n"):
+                fresh = True
+                prev = tok
+                pending_initial = None
+            elif tok:
+                prev = tok
+    spell_gender = {}
+    for spell, (male, female) in votes.items():
+        total = male + female
+        if not total or spell.lower() in PRONOUNS:
+            continue
+        if spell in name_spells:
+            if total >= 6 and max(male, female) >= 0.75 * total:
+                spell_gender[spell] = 1 if male > female else -1
+        elif total >= 24 and max(male, female) >= 0.88 * total and person[spell.lower()] >= 20:
+            gender = 1 if male > female else -1
+            spell_gender[spell] = gender
+            spell_gender[spell[:1].upper() + spell[1:]] = gender
+    for spell, (male, female) in initial.items():
+        total = male + female
+        if (total >= 50 and max(male, female) >= 0.70 * total
+                and spell not in PRONOUNS and person[spell] >= 20):
+            gender = 1 if male > female else -1
+            spell_gender.setdefault(spell, gender)
+            titled = spell[:1].upper() + spell[1:]
+            spell_gender.setdefault(titled, gender)
+    for spell, gender in FAMILY.items():
+        spell_gender.setdefault(spell, gender)
+        spell_gender.setdefault(spell[:1].upper() + spell[1:], gender)
+    given = {1: Counter(), -1: Counter()}
+    prior = Counter()
+    for seq in seqs:
+        lead, fresh, prev = 0, True, b""
+        for w in seq:
+            tok = tokens[w] if 0 <= w < len(tokens) and tokens[w] else b""
+            if tok.isalpha():
+                low = tok.lower()
+                if low in PRONOUNS:
+                    prior[w] += 1
+                    if lead:
+                        given[lead][w] += 1
+                lead = _update_lead(lead, fresh, prev, tok, spell_gender, bound={})
+                fresh = False
+                prev = tok
+            elif tok and any(c in tok for c in b".!?\n"):
+                fresh = True
+                prev = tok
+            elif tok:
+                prev = tok
+    n_pron = max(sum(prior.values()), 1)
+    pron_lifts = {1: [], -1: []}
+    ids = [w for w, c in prior.items() if c]
+    for lead in (1, -1):
+        mass = sum(given[lead].values())
+        for w in ids:
+            p_g = (given[lead][w] + 1) / (mass + len(ids))
+            p_u = (prior[w] + 1) / (n_pron + len(ids))
+            lift = log(p_g / p_u)
+            if abs(lift) >= 0.04:
+                pron_lifts[lead].append((w, lift))
+        pron_lifts[lead].sort()
+    id_gender = {}
+    for i, tok in enumerate(tokens):
+        gender = _token_gender(tok, spell_gender)
+        if not gender and tok and tok.lower() in MALE_PRON:
+            gender = 1
+        elif not gender and tok and tok.lower() in FEMALE_PRON:
+            gender = -1
+        if gender:
+            id_gender[i] = gender
+    return {
+        "spell_gender": spell_gender,
+        "pron_lifts": pron_lifts,
+        "id_gender": id_gender,
+        "agree_scale": AGREE_SCALE,
+        "agree_recent": AGREE_RECENT,
+    }
+
+
+def _update_lead(lead, fresh, prev, token, spell_gender, bound):
+    """Causal discourse gender. Object names do not steal the subject."""
+    low = token.lower()
+    gender = bound.get(token) or _token_gender(token, spell_gender)
+    if low in {b"he", b"she"}:
+        return 1 if low == b"he" else -1
+    if low in {b"his", b"hers"}:
+        return 1 if low == b"his" else -1
+    if low == b"her" and (fresh or not lead):
+        return -1
+    if gender and (fresh or not lead or prev.lower() in INTRO):
+        return gender
+    return lead
 
 
 class HLLM(BaseHLLM):
@@ -222,9 +447,9 @@ class HLLM(BaseHLLM):
 
     def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        *meta, models, chars = self.state
+        *meta, models, chars, intro, entities = self.state
         packed = [(first, pack(lex), pack(cls), *rest) for first, lex, cls, *rest in models]
-        payload = pickle.dumps((*meta, packed, pack(chars)), protocol=5)
+        payload = pickle.dumps((*meta, packed, pack(chars), intro, entities), protocol=5)
         path.write_bytes(FORMAT + lzma.compress(payload, preset=6))
 
     @classmethod
@@ -234,16 +459,25 @@ class HLLM(BaseHLLM):
         if not raw.startswith(FORMAT):
             raise ValueError("Incompatible artifact. Run scripts/generate.py with --retrain.")
         model = cls()
-        *meta, packed, chars = pickle.loads(lzma.decompress(raw[len(FORMAT):]))
+        *meta, packed, chars, intro, entities = pickle.loads(lzma.decompress(raw[len(FORMAT):]))
         models = [(first, unpack(lex), unpack(cls), *rest) for first, lex, cls, *rest in packed]
-        model._install((*meta, models, unpack(chars, bytes)))
+        model._install((*meta, models, unpack(chars, bytes), intro, entities))
         return model
 
     def _install(self, state):
         self.state = state
         (tokens, self.groups, self.alias, names, self.topics, skips,
-         self.register, self.burst, models, self.chars) = state
+         self.register, self.burst, models, self.chars, intro, entities) = state
         self.ids = {w: i for i, w in enumerate(tokens)}
+        self.inv = {i: w for w, i in self.ids.items()}
+        self.intro = intro
+        self.intro_on = os.environ.get('HL_LM_INTRO', '1') != '0'
+        self.names_on = os.environ.get('HL_LM_NAMES', '1') != '0'
+        self.spell_gender = entities["spell_gender"]
+        self.pron_lifts = entities["pron_lifts"]
+        self.id_gender = entities["id_gender"]
+        self.agree_scale = entities["agree_scale"]
+        self.agree_recent = entities["agree_recent"]
         total = sum(names.values())
         self.class_count = max(self.groups) + 1
         self.names = {w: c / total for w, c in names.items()}
@@ -285,6 +519,10 @@ class HLLM(BaseHLLM):
         self.local = {}
         self.following = self.forecast = None
         self.escape = 0.2
+        self.lead = 0
+        self.fresh_sent = True
+        self.prev_word = b''
+        self.bound = {}
 
     _next_run = next_run
 
@@ -377,6 +615,11 @@ class HLLM(BaseHLLM):
                     row[w] = row.get(w, 0) + 1
                 self.seen[w] = self.position
                 self.position += 1
+                self._observe_word(self.prefix)
+            elif self.prefix:
+                if any(c in self.prefix for c in b'.!?\n'):
+                    self.fresh_sent = True
+                self.prev_word = self.prefix
             self.history, self.quoted = h, q
             self.pool = [(tok, weights[i] * factor[c]) for tok, i, c in index.get(byte, ())]
             self.pool.extend((tok, v) for tok, v in recent if tok[0] == byte)
@@ -386,3 +629,21 @@ class HLLM(BaseHLLM):
             self.pool = [(tok, v) for tok, v in self.pool if len(tok) > n and tok[n] == byte]
         self.prefix += piece
         self.forecast = self.following = None
+
+    def _observe_word(self, token):
+        """Bind this story's names and keep a causal subject gender."""
+        gender = _token_gender(token, self.spell_gender) or self.bound.get(token, 0)
+        wid = self.ids.get(token, UNK)
+        if wid in self.names and gender:
+            self.bound[token] = gender
+        low = token.lower()
+        if low in {b"he", b"she", b"his", b"her", b"hers"}:
+            observed = 1 if low in MALE_PRON else -1
+            for name in self.mentions:
+                if name not in self.bound and name not in self.spell_gender:
+                    self.bound[name] = observed
+        self.lead = _update_lead(
+            self.lead, self.fresh_sent, self.prev_word, token,
+            self.spell_gender, self.bound)
+        self.fresh_sent = False
+        self.prev_word = token

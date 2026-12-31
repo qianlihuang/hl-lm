@@ -87,6 +87,28 @@ def _backoff(table: dict, history: tuple, size, depth: list = None):
     return extra, mass, longest, order
 
 
+def _intro_dist(self, h):
+    """Return a fit-learned name distribution for an introduction slot, else None."""
+    if not getattr(self, 'intro_on', False):
+        return None
+    intro = getattr(self, 'intro', None)
+    if not intro:
+        return None
+    last = h[-1]
+    before = h[-2]
+    if last == intro['named_id']:
+        table = intro['named']
+        return table.get(before) or table.get(0)
+    if last == intro['called_id']:
+        ctx = before
+        if ctx in intro['copula']:
+            ctx = h[-3]
+        return intro['called'].get(ctx)
+    if last == intro['is_id'] and before == intro['name_id']:
+        return intro['name_is'] or None
+    return None
+
+
 def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, factor: double[::1],
            lift: double[::1], strength: double[::1], share: double[::1], position: float):
     """Condition recurrence and related-word evidence on what the prefix explains."""
@@ -150,6 +172,26 @@ def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, fact
         group = groups[tag]
         boost += 0.17 * lift[group] - 0.11 * strength[tag]
         mass = weights[tag - first] * exp(boost)
+        dist = _intro_dist(self, h)
+        if dist:
+            # Introduction slots name a new character. Keep Record 7 name mass,
+            # but spend it on the context prior and skip the repeat cache.
+            inv = self.inv
+            mentions = self.mentions
+            filtered = {}
+            for w, p in dist.items():
+                spell = inv.get(w)
+                if spell is not None and spell not in mentions:
+                    filtered[w] = p
+            if not filtered:
+                filtered = dist
+            z = sum(filtered.values()) or 1.0
+            for w in self.names:
+                weights[w - first] = 0.0
+            for w, p in filtered.items():
+                if w >= first:
+                    weights[w - first] = mass * p / z
+            return []
         prior = 0.05 * mass if self.mentions else mass
         for w, p in self.names.items():
             weights[w - first] = prior * p
@@ -157,6 +199,30 @@ def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, fact
             recent = (mass - prior) * factor[group] / sum(self.mentions.values())
             return [(name, recent * c) for name, c in self.mentions.items()]
     return []
+
+
+def _agree(self, weights, first, history):
+    """Reweight gendered pronouns from this story's persistent subject."""
+    if not getattr(self, 'names_on', False):
+        return
+    lead = self.lead
+    if not lead:
+        return
+    row = self.pron_lifts.get(lead)
+    if not row:
+        return
+    recent = False
+    id_gender = self.id_gender
+    for tok in history:
+        if id_gender.get(tok) == lead:
+            recent = True
+            break
+    scale = self.agree_scale * (self.agree_recent if recent else 1.0)
+    n = len(weights)
+    for wid, lift in row:
+        j = wid - first
+        if 0 <= j < n:
+            weights[j] *= exp(scale * lift)
 
 
 def _marginalize(pairs, weights: double[::1], factor: double[::1]):
@@ -255,6 +321,8 @@ def next_run(self):
                 adj = 0.67 + 0.013 * (evidence - relative + float(freq[w]) + log_tail)
                 weights[w - first] *= exp(adj * evidence + (0.9 - 0.19 * relative) * share[w])
     recent = [] if gap else _adapt(self, weights, first, h, q, factor, lift, strength, share, position)
+    if not gap:
+        _agree(self, weights, first, h)
     starts = _marginalize(pairs, weights, factor)
     for token, v in recent:
         starts[token[0]] += v
