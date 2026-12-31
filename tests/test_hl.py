@@ -90,6 +90,12 @@ class FeedbackTests(unittest.TestCase):
         self.assertEqual((a["bits"], a["bytes"]), judge.evaluate_stories(Uniform(), docs))
         self.assertEqual(sum(x["bytes"] for x in a["slices"].values()), a["bytes"])
 
+    def test_bool_bits_rejected(self):
+        a = feedback.score(Uniform(), [b"a"])
+        a["rows"][0]["bits"] = True
+        with self.assertRaisesRegex(ValueError, "invalid loss"):
+            feedback.validate(a)
+
 
 class RunTests(unittest.TestCase):
     def setUp(self):
@@ -122,12 +128,25 @@ class RunTests(unittest.TestCase):
                 run(self.dev, "dev", 7, True, "another idea")
 
     def test_artifact_and_switches_bound(self):
-        run(self.dev, "dev", 7, True, "baseline")
+        with patch.dict("os.environ", {"HL_LM_MIX": "0.4"}):
+            result = run(self.dev, "dev", 7, True, "baseline")
+        self.assertEqual(result["recipe"]["flags"]["HL_LM_MIX"], "0.4")
         with (
-            patch.dict("os.environ", {"HL_LM_TEST_SWITCH": "on"}),
+            patch.dict("os.environ", {"HL_LM_MIX": "0.5"}),
             self.assertRaisesRegex(ValueError, "recipe"),
         ):
             replay(self.dev)
-        (self.dev / "model.bin").write_bytes(b"wrong model")
-        with self.assertRaisesRegex(ValueError, "artifact"):
-            replay(self.dev)
+        with patch.dict("os.environ", {"HL_LM_MIX": "0.4"}):
+            (self.dev / "model.bin").write_bytes(b"wrong model")
+            with self.assertRaisesRegex(ValueError, "artifact"):
+                replay(self.dev)
+
+    def test_fingerprint_ignores_ds_store(self):
+        from hl import runner
+
+        d = self.root / "pkg"
+        d.mkdir()
+        (d / "mod.py").write_text("x = 1\n", encoding="utf-8")
+        before = runner.fingerprint(d)
+        (d / ".DS_Store").write_bytes(b"junk")
+        self.assertEqual(runner.fingerprint(d), before)

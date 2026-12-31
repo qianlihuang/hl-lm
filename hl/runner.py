@@ -35,18 +35,21 @@ def fingerprint(path):
         {
             p.relative_to(path).as_posix(): splits.sha(p.read_bytes())
             for p in path.rglob("*")
-            if p.is_file() and "__pycache__" not in p.parts
+            if p.is_file() and "__pycache__" not in p.parts and p.name != ".DS_Store"
         }
     )
 
 
 def recipe():
-    flags = {k: v for k, v in os.environ.items() if k.startswith("HL_LM_") or k == "PYTHONHASHSEED"}
+    flags = {
+        k: os.environ[k]
+        for k in sorted(os.environ)
+        if k.startswith("HL_LM_") or k == "PYTHONHASHSEED"
+    }
     return {
         "model": fingerprint(ROOT / "hl_lm"),
         "python": platform.python_version(),
-        "flags": digest(flags),
-        "keys": sorted(flags),
+        "flags": flags,
     }
 
 

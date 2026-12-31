@@ -47,6 +47,7 @@ def validate(result):
         if any(
             type(r["bytes"]) is not int
             or r["bytes"] < 0
+            or type(r["bits"]) not in (int, float)
             or not math.isfinite(r["bits"])
             or r["bits"] < 0
             for r in items

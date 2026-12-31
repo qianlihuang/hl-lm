@@ -34,7 +34,10 @@ def inspect_prefix(model, prefix, continuations, fields):
     """Compare exact UTF-8 continuations from independent resets of the same prefix."""
     if not continuations:
         raise ValueError("need at least one continuation")
+    if len(set(continuations)) != len(continuations):
+        raise ValueError("duplicate continuation")
     costs = {}
+    baseline = None
     for text in continuations:
         model.reset()
         for b in prefix.encode():
@@ -42,18 +45,25 @@ def inspect_prefix(model, prefix, continuations, fields):
             model.update(b)
         state = {}
         for name in fields:
-            value = vars(model)[name]
+            try:
+                value = getattr(model, name)
+            except AttributeError as exc:
+                raise ValueError(f"missing state field: {name}") from exc
             if isinstance(value, bytes):
                 value = value.decode(errors="replace")
             if not isinstance(value, (str, int, float, bool, type(None))):
                 raise TypeError(f"{name} is not a scalar field")
             state[name] = value
+        if baseline is None:
+            baseline = state
+        elif state != baseline:
+            raise RuntimeError("model state drifted across resets")
         bits = 0.0
         for b in text.encode():
             bits += judge.validate_probs_and_nll(model.predict(), b)
             model.update(b)
         costs[text] = bits
-    return {"bits": costs, "state": state}
+    return {"bits": costs, "state": baseline}
 
 
 def probe(folder, prefix, continuations, fields):

@@ -57,3 +57,34 @@ class Cases(unittest.TestCase):
         out = cases.inspect_prefix(GapObserver(), "He met a girl named Lily", ["."], ["prev_word"])
         self.assertEqual(out["state"]["prev_word"], " ")
         self.assertEqual(out["bits"]["."], 8.0)
+
+    def test_probe_slots_property_and_reset_drift(self):
+        class SlottedModel:
+            __slots__ = ("_seen", "drifts")
+
+            def __init__(self, drifts=False):
+                self._seen = 0
+                self.drifts = drifts
+
+            def reset(self):
+                if not self.drifts:
+                    self._seen = 0
+
+            def predict(self):
+                return [1 / 256] * 256
+
+            def update(self, _byte):
+                self._seen += 1
+
+            @property
+            def seen(self):
+                return self._seen
+
+        out = cases.inspect_prefix(SlottedModel(), "abc", ["d", "e"], ["seen"])
+        self.assertEqual(out["state"], {"seen": 3})
+        with self.assertRaisesRegex(ValueError, "missing state field"):
+            cases.inspect_prefix(SlottedModel(), "abc", ["d"], ["unknown"])
+        with self.assertRaisesRegex(ValueError, "duplicate continuation"):
+            cases.inspect_prefix(SlottedModel(), "abc", ["d", "d"], ["seen"])
+        with self.assertRaisesRegex(RuntimeError, "drifted across resets"):
+            cases.inspect_prefix(SlottedModel(drifts=True), "abc", ["d", "e"], ["seen"])
