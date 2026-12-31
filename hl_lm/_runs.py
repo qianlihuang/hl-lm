@@ -1,4 +1,4 @@
-r"""Predict word and separator runs. Optionally compile this file with Cython.
+r"""Predict word and separator runs, spectral semantics, and byte mixing. Optionally compile with Cython.
 
     mkdir -p build
     python3 -m cython -3 hl_lm/_runs.py -o build/_runs.c
@@ -8,8 +8,8 @@ r"""Predict word and separator runs. Optionally compile this file with Cython.
 Keep the generated C outside the package. Both paths use the same saved tables.
 
 The pilot fits log-linear corrections on training stories omitted from its
-count tables. At inference the coefficients are fixed and only story state
-changes. The Python and Cython paths use the same feature order.
+count tables using exact L2-regularized Newton-Raphson (IRLS). At inference
+the coefficients are fixed and only causal within-story state changes.
 """
 from __future__ import annotations
 
@@ -22,11 +22,23 @@ except ImportError:
     class cython:
         compiled = False
 
+        @staticmethod
+        def boundscheck(_flag):
+            return lambda fn: fn
+
+        @staticmethod
+        def wraparound(_flag):
+            return lambda fn: fn
+
+        @staticmethod
+        def cdivision(_flag):
+            return lambda fn: fn
+
 if cython.compiled:
     from cython import double, Py_ssize_t
-    from cython.cimports.libc.math import exp, log, log1p, pow
+    from cython.cimports.libc.math import cos, exp, fabs, log, log1p, pow, sqrt
 else:
-    from math import exp, log, log1p, pow
+    from math import cos, exp, fabs, log, log1p, pow, sqrt
 
 UNK, BOS, SPACE = range(3)
 
@@ -43,10 +55,425 @@ def byte_buffers():
     return [_buffer(256) for _ in range(5)]
 
 
+# ---------------------------------------------------------------------------
+# Exact L2-regularized Newton-Raphson (IRLS) solver for paired logistic fit
+# ---------------------------------------------------------------------------
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+def solve_logistic(contrasts: list, n: Py_ssize_t, ridge: double = 60.0):
+    """Fit beta minimizing sum log(1 + exp(-beta · x_i)) + 0.5 * ridge * ||beta||^2."""
+    if cython.compiled:
+        cython.declare(m=Py_ssize_t, i=Py_ssize_t, j=Py_ssize_t, k=Py_ssize_t,
+                       it=Py_ssize_t, off=Py_ssize_t, i_off=Py_ssize_t,
+                       score=double, err=double, wt=double, v=double, s=double,
+                       max_step=double, xi=double)
+    m = len(contrasts)
+    flat_arr = array('d')
+    for row in contrasts:
+        flat_arr.extend(row)
+    flat: double[::1] = flat_arr
+    coef_arr = array('d', [0.0]) * n
+    coef: double[::1] = coef_arr
+    g_arr = array('d', [0.0]) * n
+    g: double[::1] = g_arr
+    h_arr = array('d', [0.0]) * (n * n)
+    h: double[::1] = h_arr
+
+    for it in range(12):
+        for i in range(n):
+            g[i] = -ridge * coef[i]
+            off = i * n
+            for j in range(i + 1):
+                h[off + j] = 0.0
+            h[off + i] = ridge
+        for k in range(m):
+            off = k * n
+            score = 0.0
+            for i in range(n):
+                score += coef[i] * flat[off + i]
+            if score > 50.0:
+                score = 50.0
+            elif score < -50.0:
+                score = -50.0
+            err = 1.0 / (1.0 + exp(score))
+            wt = err * (1.0 - err)
+            for i in range(n):
+                xi = flat[off + i]
+                if xi != 0.0:
+                    g[i] += err * xi
+                    s = wt * xi
+                    i_off = i * n
+                    for j in range(i + 1):
+                        h[i_off + j] += s * flat[off + j]
+        # Cholesky factorization of lower-triangular SPD Hessian H = L L^T
+        for i in range(n):
+            off = i * n
+            for j in range(i + 1):
+                v = h[off + j]
+                for k in range(j):
+                    v -= h[off + k] * h[j * n + k]
+                if i == j:
+                    h[off + j] = sqrt(v if v > 1e-12 else 1e-12)
+                else:
+                    h[off + j] = v / h[j * n + j]
+        # Forward & backward substitution
+        for i in range(n):
+            off = i * n
+            v = g[i]
+            for j in range(i):
+                v -= h[off + j] * g[j]
+            g[i] = v / h[off + i]
+        max_step = 0.0
+        for i in range(n - 1, -1, -1):
+            v = g[i]
+            for j in range(i + 1, n):
+                v -= h[j * n + i] * g[j]
+            v /= h[i * n + i]
+            g[i] = v
+            coef[i] += v
+            if fabs(v) > max_step:
+                max_step = fabs(v)
+        if max_step < 1e-5:
+            break
+    return coef_arr
+
+
+# ---------------------------------------------------------------------------
+# Pure-linear-algebra truncated Document SVD (LSA/PCA) & EM Topic Mixture
+# ---------------------------------------------------------------------------
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+def fit_doc_svd(n_docs: Py_ssize_t, vocab: Py_ssize_t, R: Py_ssize_t, iters: Py_ssize_t,
+                doc_ptr_arr, doc_w_arr, doc_c_arr):
+    """Randomized subspace-iteration SVD of L2-normalized TF-IDF document-word matrix.
+
+    Returns int8-quantized (v0_q, v0_scale, v_q, v_scales) where dim 0 is global
+    IDF centrality and dims 1..R are centered orthonormal semantic axes.
+    """
+    if cython.compiled:
+        cython.declare(R_tot=Py_ssize_t, P=Py_ssize_t, d=Py_ssize_t, w=Py_ssize_t,
+                       p=Py_ssize_t, q=Py_ssize_t, r=Py_ssize_t, i=Py_ssize_t,
+                       j=Py_ssize_t, idx=Py_ssize_t, it=Py_ssize_t, sweep=Py_ssize_t,
+                       cidx=Py_ssize_t, d_off=Py_ssize_t, w_off=Py_ssize_t,
+                       h_u=cython.ulonglong,
+                       u1=double, u2=double, c=double, v=double, dot=double, nrm=double,
+                       yi=double, bpq=double, max_off=double, tau=double, t=double,
+                       cs=double, sn=double, bpp=double, bqq=double, brp=double, brq=double,
+                       erp=double, erq=double, s=double, mx=double, sc=double)
+    R_tot = R + 1
+    P = R_tot + 16
+    if P > vocab:
+        P = vocab
+    if P > n_docs:
+        P = n_docs
+    if R_tot > P:
+        raise ValueError("Document SVD needs at least R + 1 documents and vocabulary entries")
+
+    doc_ptr: cython.int[::1] = doc_ptr_arr
+    doc_w: cython.int[::1] = doc_w_arr
+    doc_c: double[::1] = doc_c_arr
+
+    Q_arr = array('d', [0.0]) * (vocab * P)
+    Y_arr = array('d', [0.0]) * (n_docs * P)
+    Z_arr = array('d', [0.0]) * (vocab * P)
+    Q: double[::1] = Q_arr
+    Y: double[::1] = Y_arr
+    Z: double[::1] = Z_arr
+
+    # Deterministic Gaussian-like initialization
+    for w in range(vocab):
+        for p in range(P):
+            h_u = ((w + 1) * 2654435761 ^ (p + 1) * 2246822519) & 0xFFFFFFFF
+            h_u = ((h_u ^ (h_u >> 13)) * 3266489917) & 0xFFFFFFFF
+            h_u = (h_u ^ (h_u >> 16)) & 0xFFFFFFFF
+            u1 = ((h_u & 0xFFFF) + 1.0) / 65537.0
+            u2 = (((h_u >> 16) & 0xFFFF) + 1.0) / 65537.0
+            Q[w * P + p] = sqrt(-2.0 * log(u1)) * cos(6.283185307179586 * u2)
+
+    for it in range(iters):
+        for i in range(n_docs * P):
+            Y[i] = 0.0
+        for d in range(n_docs):
+            d_off = d * P
+            for idx in range(doc_ptr[d], doc_ptr[d + 1]):
+                c = doc_c[idx]
+                w_off = doc_w[idx] * P
+                for p in range(P):
+                    Y[d_off + p] += c * Q[w_off + p]
+        for i in range(vocab * P):
+            Z[i] = 0.0
+        for d in range(n_docs):
+            d_off = d * P
+            for idx in range(doc_ptr[d], doc_ptr[d + 1]):
+                c = doc_c[idx]
+                w_off = doc_w[idx] * P
+                for p in range(P):
+                    Z[w_off + p] += c * Y[d_off + p]
+        # Modified Gram-Schmidt orthonormalization of columns
+        for j in range(P):
+            for i in range(j):
+                dot = 0.0
+                for w in range(vocab):
+                    dot += Z[w * P + j] * Q[w * P + i]
+                for w in range(vocab):
+                    Z[w * P + j] -= dot * Q[w * P + i]
+            nrm = 0.0
+            for w in range(vocab):
+                v = Z[w * P + j]
+                nrm += v * v
+            nrm = sqrt(nrm) + 1e-12
+            for w in range(vocab):
+                Q[w * P + j] = Z[w * P + j] / nrm
+
+    # Final projection Y = X Q, B = Y^T Y (P x P symmetric), Jacobi eigendecomposition
+    for i in range(n_docs * P):
+        Y[i] = 0.0
+    for d in range(n_docs):
+        for idx in range(doc_ptr[d], doc_ptr[d + 1]):
+            c = doc_c[idx]
+            w = doc_w[idx]
+            for p in range(P):
+                Y[d * P + p] += c * Q[w * P + p]
+
+    B_arr = array('d', [0.0]) * (P * P)
+    E_arr = array('d', [0.0]) * (P * P)
+    B: double[::1] = B_arr
+    E: double[::1] = E_arr
+    for d in range(n_docs):
+        for i in range(P):
+            yi = Y[d * P + i]
+            if yi != 0.0:
+                for j in range(i, P):
+                    B[i * P + j] += yi * Y[d * P + j]
+    for i in range(P):
+        E[i * P + i] = 1.0
+        for j in range(i):
+            B[i * P + j] = B[j * P + i]
+
+    for sweep in range(45):
+        max_off = 0.0
+        for p in range(P - 1):
+            for q in range(p + 1, P):
+                bpq = B[p * P + q]
+                if fabs(bpq) > max_off:
+                    max_off = fabs(bpq)
+                if fabs(bpq) < 1e-12:
+                    continue
+                tau = (B[q * P + q] - B[p * P + p]) / (2.0 * bpq)
+                t = (1.0 if tau >= 0.0 else -1.0) / (fabs(tau) + sqrt(1.0 + tau * tau))
+                cs = 1.0 / sqrt(1.0 + t * t)
+                sn = t * cs
+                bpp = B[p * P + p]
+                bqq = B[q * P + q]
+                B[p * P + p] = bpp - t * bpq
+                B[q * P + q] = bqq + t * bpq
+                B[p * P + q] = 0.0
+                B[q * P + p] = 0.0
+                for r in range(P):
+                    if r != p and r != q:
+                        brp = B[r * P + p]
+                        brq = B[r * P + q]
+                        B[r * P + p] = cs * brp - sn * brq
+                        B[p * P + r] = B[r * P + p]
+                        B[r * P + q] = sn * brp + cs * brq
+                        B[q * P + r] = B[r * P + q]
+                    erp = E[r * P + p]
+                    erq = E[r * P + q]
+                    E[r * P + p] = cs * erp - sn * erq
+                    E[r * P + q] = sn * erp + cs * erq
+        if max_off < 1e-9:
+            break
+
+    diag = [B[r * P + r] for r in range(P)]
+    ord_idx_arr = array('i', sorted(range(P), key=lambda idx_e: -diag[idx_e]))
+    ord_idx: cython.int[::1] = ord_idx_arr
+
+    # Extract right singular vectors V_out[r, w] and int8-quantize per dimension
+    V_out_arr = array('d', [0.0]) * (R_tot * vocab)
+    V_out: double[::1] = V_out_arr
+    for r in range(R_tot):
+        cidx = ord_idx[r]
+        for w in range(vocab):
+            w_off = w * P
+            s = 0.0
+            for p in range(P):
+                s += Q[w_off + p] * E[p * P + cidx]
+            V_out[r * vocab + w] = s
+
+    # Canonicalize sign of each singular vector (positive sum) for reproducibility
+    for r in range(R_tot):
+        s = 0.0
+        for w in range(vocab):
+            s += V_out[r * vocab + w]
+        if s < 0.0:
+            for w in range(vocab):
+                V_out[r * vocab + w] = -V_out[r * vocab + w]
+
+    # Quantize dim 0 -> v0_q and dims 1..R -> v_q
+    mx = 1e-12
+    for w in range(vocab):
+        v = fabs(V_out[w])
+        if v > mx:
+            mx = v
+    v0_scale = mx / 127.0
+    v0_q = bytearray(vocab)
+    for w in range(vocab):
+        q_i = int(round(V_out[w] / v0_scale))
+        if q_i > 127:
+            q_i = 127
+        elif q_i < -127:
+            q_i = -127
+        v0_q[w] = q_i & 0xFF
+
+    v_q = bytearray(R * vocab)
+    v_scales = []
+    for r in range(R):
+        mx = 1e-12
+        for w in range(vocab):
+            v = fabs(V_out[(r + 1) * vocab + w])
+            if v > mx:
+                mx = v
+        sc = mx / 127.0
+        v_scales.append(sc)
+        for w in range(vocab):
+            q_i = int(round(V_out[(r + 1) * vocab + w] / sc))
+            if q_i > 127:
+                q_i = 127
+            elif q_i < -127:
+                q_i = -127
+            v_q[r * vocab + w] = q_i & 0xFF
+
+    return bytes(v0_q), v0_scale, bytes(v_q), v_scales
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+def fit_em_topics(n_docs: Py_ssize_t, vocab: Py_ssize_t, K: Py_ssize_t, iters: Py_ssize_t,
+                  alpha_bg: double, doc_ptr_arr, doc_w_arr, doc_c_arr):
+    """Fit K-topic Multinomial Mixture via EM on sublinear document word counts.
+
+    Returns (log_pi, log_ratio_q_bytes) where log_ratio = log(P(w|z)/P_bg(w))
+    is int8-quantized on [-6, 6] (~65 KiB LZMA for K=16).
+    """
+    if cython.compiled:
+        cython.declare(d=Py_ssize_t, w=Py_ssize_t, k=Py_ssize_t, idx=Py_ssize_t,
+                       it=Py_ssize_t, s_idx=Py_ssize_t, e_idx=Py_ssize_t, h_u=cython.ulonglong,
+                       grand=double, total=double, mx=double, ll=double, zsum=double,
+                       p=double, v=double, pisum=double, lr=double)
+    doc_ptr: cython.int[::1] = doc_ptr_arr
+    doc_w: cython.int[::1] = doc_w_arr
+    doc_c: double[::1] = doc_c_arr
+
+    tot_arr = array('d', [0.0]) * vocab
+    bg_arr = array('d', [0.0]) * vocab
+    pwz_arr = array('d', [0.0]) * (K * vocab)
+    new_pwz_arr = array('d', [0.0]) * (K * vocab)
+    log_pwz_arr = array('d', [0.0]) * (K * vocab)
+    pi_arr = array('d', [1.0 / K]) * K
+    new_pi_arr = array('d', [0.0]) * K
+    post_arr = array('d', [0.0]) * K
+
+    tot: double[::1] = tot_arr
+    bg: double[::1] = bg_arr
+    pwz: double[::1] = pwz_arr
+    new_pwz: double[::1] = new_pwz_arr
+    log_pwz: double[::1] = log_pwz_arr
+    pi: double[::1] = pi_arr
+    new_pi: double[::1] = new_pi_arr
+    post: double[::1] = post_arr
+
+    grand = 0.0
+    for d in range(n_docs):
+        for idx in range(doc_ptr[d], doc_ptr[d + 1]):
+            tot[doc_w[idx]] += doc_c[idx]
+            grand += doc_c[idx]
+    for w in range(vocab):
+        bg[w] = (tot[w] + 1.0) / (grand + vocab)
+
+    # Deterministic hashed document partition init
+    for d in range(n_docs):
+        h_u = (d * 2654435761 ^ 2246822519) & 0xFFFFFFFF
+        h_u = ((h_u ^ (h_u >> 13)) * 3266489917) & 0xFFFFFFFF
+        h_u = (h_u ^ (h_u >> 16)) & 0xFFFFFFFF
+        k = h_u % K
+        for idx in range(doc_ptr[d], doc_ptr[d + 1]):
+            new_pwz[k * vocab + doc_w[idx]] += doc_c[idx]
+    for k in range(K):
+        total = 0.0
+        for w in range(vocab):
+            v = new_pwz[k * vocab + w] + 5.0 * bg[w] + 1e-3
+            pwz[k * vocab + w] = v
+            total += v
+        for w in range(vocab):
+            p = pwz[k * vocab + w] / total
+            pwz[k * vocab + w] = p
+            log_pwz[k * vocab + w] = log(p)
+
+    for it in range(iters):
+        for idx in range(K * vocab):
+            new_pwz[idx] = 0.0
+        for k in range(K):
+            new_pi[k] = 0.0
+        for d in range(n_docs):
+            s_idx = doc_ptr[d]
+            e_idx = doc_ptr[d + 1]
+            mx = -1e300
+            for k in range(K):
+                ll = log(pi[k])
+                for idx in range(s_idx, e_idx):
+                    ll += doc_c[idx] * log_pwz[k * vocab + doc_w[idx]]
+                post[k] = ll
+                if ll > mx:
+                    mx = ll
+            zsum = 0.0
+            for k in range(K):
+                post[k] = exp(post[k] - mx)
+                zsum += post[k]
+            for k in range(K):
+                p = post[k] / zsum
+                new_pi[k] += p
+                if p > 1e-5:
+                    for idx in range(s_idx, e_idx):
+                        new_pwz[k * vocab + doc_w[idx]] += p * doc_c[idx]
+        pisum = 0.0
+        for k in range(K):
+            pisum += new_pi[k] + 1.0
+        for k in range(K):
+            pi[k] = (new_pi[k] + 1.0) / pisum
+            total = 0.0
+            for w in range(vocab):
+                v = new_pwz[k * vocab + w] + alpha_bg * bg[w] + 1e-4
+                pwz[k * vocab + w] = v
+                total += v
+            for w in range(vocab):
+                p = pwz[k * vocab + w] / total
+                pwz[k * vocab + w] = p
+                log_pwz[k * vocab + w] = log(p)
+
+    log_pi = [log(pi[k]) for k in range(K)]
+    lr_q = bytearray(K * vocab)
+    scale_q = 127.0 / 6.0
+    for k in range(K):
+        for w in range(vocab):
+            lr = log(pwz[k * vocab + w] / bg[w])
+            if lr > 6.0:
+                lr = 6.0
+            elif lr < -6.0:
+                lr = -6.0
+            q_i = int(round(lr * scale_q))
+            if q_i > 127:
+                q_i = 127
+            elif q_i < -127:
+                q_i = -127
+            lr_q[k * vocab + w] = q_i & 0xFF
+    return log_pi, bytes(lr_q)
+
+
 def columns(bases, pairs, uni, first, slopes):
     """Keep list iteration for Python. Native loops can instead scan contiguous buffers."""
-    # Cache the introduction prior in bins of log story position. Words that
-    # cluster in a few stories are less likely to be introduced late.
     priors = [bases]
     if first != SPACE:
         for phase in range(1, 17):
@@ -78,8 +505,6 @@ def index_rows(table):
 
 def _backoff(table: dict, history: tuple, size, index: dict, depth: cython.uchar[::1] = None):
     """Interpolate discounted counts, leaving residual mass for the unigram prior."""
-    # Each continuation is discounted once per matching suffix. Dense buffers
-    # make repeated additions cheap in native code. Python touches only hits.
     if cython.compiled:
         cython.declare(extra=double[::1], w=Py_ssize_t, count=cython.long,
                        row=dict, start=Py_ssize_t, discount=double, scale=double, reserved=double,
@@ -114,7 +539,6 @@ def _backoff(table: dict, history: tuple, size, index: dict, depth: cython.uchar
                     depth[w] = len(history) - start
                 extra[w] += (count - discount) * scale
                 reserved += discount
-            # Sum discounts directly to avoid losing a small positive tail.
             mass = reserved * scale
     if not cython.compiled:
         extra.pop(UNK, None)
@@ -181,10 +605,233 @@ def _choice(self, weights: double[::1], first: Py_ssize_t, factor: double[::1]):
     return UNK
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def update_spectral(doc_R: Py_ssize_t, em_K: Py_ssize_t, j: Py_ssize_t,
+                    dw_c: double, idf_j: double,
+                    doc_V_proj: double[::1], doc_vec: double[::1], loc_vec: double[::1],
+                    em_log_ratio: double[::1], em_logp: double[::1]):
+    """Update causal global/local SVD vectors and EM topic log-posteriors for committed word j."""
+    if cython.compiled:
+        cython.declare(r=Py_ssize_t, k=Py_ssize_t, off=Py_ssize_t, dw=double, vp=double)
+    if doc_R > 0:
+        dw = dw_c * idf_j
+        off = j * doc_R
+        for r in range(doc_R):
+            vp = doc_V_proj[off + r]
+            doc_vec[r] += dw * vp
+            loc_vec[r] = 0.88 * loc_vec[r] + idf_j * vp
+    if em_K > 0:
+        off = j * em_K
+        for k in range(em_K):
+            em_logp[k] += dw_c * em_log_ratio[off + k]
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def _spectral_prepare(self):
+    """Compute normalized global/local spectral vectors and active EM posteriors once per boundary."""
+    if cython.compiled:
+        cython.declare(R=Py_ssize_t, K=Py_ssize_t, r=Py_ssize_t, k=Py_ssize_t, n_em=Py_ssize_t,
+                       ng=double, nl=double, inv_g=double, inv_l=double, mx=double, zs=double, p=double)
+    use_g = False
+    use_l = False
+    ug = None
+    ul = None
+    if self.doc_R > 0:
+        R = self.doc_R
+        doc_vec: double[::1] = self.doc_vec
+        loc_vec: double[::1] = self.loc_vec
+        ng = 0.0
+        nl = 0.0
+        for r in range(R):
+            ng += doc_vec[r] * doc_vec[r]
+            nl += loc_vec[r] * loc_vec[r]
+        if ng > 1e-12:
+            use_g = True
+            inv_g = 1.0 / sqrt(ng + 0.05)
+            ug_buf: double[::1] = self.doc_ug
+            for r in range(R):
+                ug_buf[r] = doc_vec[r] * inv_g
+            ug = self.doc_ug
+        if nl > 1e-12:
+            use_l = True
+            inv_l = 1.0 / sqrt(nl + 0.05)
+            ul_buf: double[::1] = self.doc_ul
+            for r in range(R):
+                ul_buf[r] = loc_vec[r] * inv_l
+            ul = self.doc_ul
+    em_act_k = None
+    em_act_p = None
+    n_em = 0
+    if self.em_K > 0 and self.em_n >= 1:
+        K = self.em_K
+        em_lp: double[::1] = self.em_logp
+        mx = em_lp[0]
+        for k in range(1, K):
+            if em_lp[k] > mx:
+                mx = em_lp[k]
+        em_ps: double[::1] = self.em_ps
+        zs = 0.0
+        for k in range(K):
+            p = exp(0.50 * (em_lp[k] - mx))
+            em_ps[k] = p
+            zs += p
+        em_k_buf: cython.int[::1] = self.em_act_k
+        em_p_buf: double[::1] = self.em_act_p
+        for k in range(K):
+            p = em_ps[k] / zs
+            if p > 1e-4:
+                em_k_buf[n_em] = k
+                em_p_buf[n_em] = p
+                n_em += 1
+        em_act_k = self.em_act_k
+        em_act_p = self.em_act_p
+    return use_g, ug, use_l, ul, em_act_k, em_act_p, n_em
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def _apply_spectral(self, weights: double[::1], first: Py_ssize_t, share: double[::1],
+                    position: float, prep):
+    """Apply centered Document SVD (global + local scene + v0) and EM K=16 lift in one cache-friendly pass."""
+    use_g, ug_arr, use_l, ul_arr, em_k_arr, em_p_arr, n_em_in = prep
+    has_em: cython.bint = n_em_in > 0
+    if not (use_g or use_l or has_em):
+        return
+    if cython.compiled:
+        cython.declare(V=Py_ssize_t, R=Py_ssize_t, K=Py_ssize_t, j=Py_ssize_t, r=Py_ssize_t,
+                       w=Py_ssize_t, off=Py_ssize_t, eoff=Py_ssize_t, a=Py_ssize_t, n_em=Py_ssize_t,
+                       tag_j=Py_ssize_t, dg=double, dl=double, vs=double, mix=double, el=double,
+                       adj=double, sh=double, rep=cython.bint, both_gl=cython.bint,
+                       b0=double, b1=double, b2=double, b3=double,
+                       b4=double, b5=double, b6=double, b7=double, b8=double, b9=double,
+                       g_base=double)
+    beta: double[::1] = self.spectral_mix
+    b0, b1, b2, b3 = beta[0], beta[1], beta[2], beta[3]
+    b4, b5, b6, b7, b8, b9 = beta[4], beta[5], beta[6], beta[7], beta[8], beta[9]
+    if not (b0 or b1 or b2 or b3 or b4 or b5 or b6 or b7 or b8 or b9):
+        return
+
+    V = len(weights)
+    R = self.doc_R
+    K = self.em_K
+    tag_j = self.tag - first if self.tag >= first else -1
+    seen: cython.int[::1] = self.seen
+
+    ug: double[::1] = ug_arr if use_g else _buffer(1)
+    ul: double[::1] = ul_arr if use_l else _buffer(1)
+    V_score: cython.float[::1] = self.doc_V_score if (use_g or use_l) else array('f', [0.0])
+    v0: cython.float[::1] = self.doc_v0 if use_g else array('f', [0.0])
+    em_ratios: cython.float[::1] = self.em_ratios if has_em else array('f', [0.0])
+    em_k: cython.int[::1] = em_k_arr if has_em else array('i', [0])
+    em_p: double[::1] = em_p_arr if has_em else _buffer(1)
+    n_em = n_em_in
+    both_gl = use_g and use_l
+    g_base = b0 + b3 * position
+
+    # Precompute combined vector for the ~97% of words that are unseen with zero lexical share.
+    u_comb_arr = self.doc_ucomb
+    u_comb: double[::1] = u_comb_arr if both_gl else _buffer(1)
+    if both_gl:
+        for r in range(R):
+            u_comb[r] = g_base * ug[r] + b4 * ul[r]
+
+    for j in range(V):
+        if j == tag_j:
+            continue
+        w = first + j
+        rep = seen[w] >= 0
+        sh = share[w]
+        adj = 0.0
+        if both_gl:
+            off = j * R
+            if (not rep) and sh == 0.0:
+                dg = 0.0
+                for r in range(R):
+                    dg += u_comb[r] * V_score[off + r]
+                adj += dg + v0[j] * b6
+            else:
+                dg = 0.0
+                dl = 0.0
+                for r in range(R):
+                    vs = V_score[off + r]
+                    dg += ug[r] * vs
+                    dl += ul[r] * vs
+                adj += dg * (g_base + (b1 if rep else 0.0) + b2 * sh)
+                adj += v0[j] * (b6 + (b7 if rep else 0.0))
+                adj += dl * (b4 + (b5 if rep else 0.0))
+        elif use_g:
+            off = j * R
+            dg = 0.0
+            for r in range(R):
+                dg += ug[r] * V_score[off + r]
+            adj += dg * (g_base + (b1 if rep else 0.0) + b2 * sh)
+            adj += v0[j] * (b6 + (b7 if rep else 0.0))
+        elif use_l:
+            off = j * R
+            dl = 0.0
+            for r in range(R):
+                dl += ul[r] * V_score[off + r]
+            adj += dl * (b4 + (b5 if rep else 0.0))
+        if has_em:
+            eoff = j * K
+            mix = 0.0
+            for a in range(n_em):
+                mix += em_p[a] * em_ratios[eoff + em_k[a]]
+            if mix > 1e-6:
+                el = log(mix)
+                if el > 4.0:
+                    el = 4.0
+                elif el < -4.0:
+                    el = -4.0
+                adj += el * (b8 + (b9 if rep else 0.0))
+        if adj != 0.0:
+            if adj > 6.0:
+                adj = 6.0
+            elif adj < -6.0:
+                adj = -6.0
+            weights[j] *= exp(adj)
+
+
+def _spectral_for_word(self, w: Py_ssize_t, first: Py_ssize_t, V: Py_ssize_t, prep):
+    """Evaluate (dg, dl, v0, em_lift) for a single candidate word during pilot training."""
+    if w == self.tag or w < first:
+        return 0.0, 0.0, 0.0, 0.0
+    use_g, ug, use_l, ul, em_k, em_p, n_em = prep
+    j = w - first
+    dg = dl = v0_val = em_l = 0.0
+    if use_g or use_l:
+        R = self.doc_R
+        off = j * R
+        V_score = self.doc_V_score
+        if use_g:
+            for r in range(R):
+                dg += ug[r] * V_score[off + r]
+            v0_val = self.doc_v0[j]
+        if use_l:
+            for r in range(R):
+                dl += ul[r] * V_score[off + r]
+    if n_em > 0:
+        K = self.em_K
+        eoff = j * K
+        mix = 0.0
+        em_ratios = self.em_ratios
+        for a in range(n_em):
+            mix += em_p[a] * em_ratios[eoff + em_k[a]]
+        if mix > 1e-6:
+            em_l = log(mix)
+            if em_l > 4.0:
+                em_l = 4.0
+            elif em_l < -4.0:
+                em_l = -4.0
+    return dg, dl, v0_val, em_l
+
+
 def _context(self, weights: double[::1], first: Py_ssize_t, factor: double[::1],
              share: double[::1], strength: double[::1], position: float,
              speech: cython.bint, history: tuple, target: Py_ssize_t):
-    """Fit or apply the short-range, long-range and document cue interactions."""
+    """Fit or apply short-range, long-range and document cue interactions."""
     if cython.compiled:
         cython.declare(near_sums=double[::1], near_peaks=double[::1],
                        far_sums=double[::1], far_peaks=double[::1],
@@ -193,11 +840,6 @@ def _context(self, weights: double[::1], first: Py_ssize_t, factor: double[::1],
                        rate=double, evidence=double, spec=double, near=double, far=double, doc=double)
     size: Py_ssize_t = first + len(weights)
     training: cython.bint = target != 0
-    if training:
-        other = _choice(self, weights, first, factor)
-        if not other or other == target:
-            return
-        selected = (target, other)
     near_sums, near_peaks = _summarize(self.near, history[-10:-3], size)
     far_sums, far_peaks = _summarize(self.far, history[-40:-10], size)
     seen: cython.int[::1] = self.seen
@@ -206,47 +848,60 @@ def _context(self, weights: double[::1], first: Py_ssize_t, factor: double[::1],
     specificity: double[::1] = self.specificity
     totals: double[::1] = self.topic
     peaks: double[::1] = self.peaks
+
+    if training:
+        # Sample up to 2 independent negatives from q for lower-variance IRLS estimation
+        pairs_out = []
+        for _ in range(2):
+            other = _choice(self, weights, first, factor)
+            if not other or other == target:
+                continue
+            selected = (target, other)
+            rows = []
+            for w in selected:
+                x, y, z, t = near_sums[w], near_peaks[w], far_sums[w], far_peaks[w]
+                topic = totals[w]
+                peak = peaks[w]
+                rep = seen[w] >= 0 and w != tag
+                hit = share[w]
+                evidence = strength[w]
+                rate = rates[w]
+                spec = specificity[w]
+                rows.append([
+                    x, x * position, x * speech, x * hit, x * rep,
+                    y, y * rep, y * hit, y * evidence, y * rate,
+                    z, z * position, z * speech, z * rep, z * rate,
+                    t, t * rep, t * speech, t * rate, t * t,
+                    topic, topic * position, topic * rep,
+                    peak, peak * rep, peak * rate, peak * spec, peak * peak, peak * evidence,
+                    y * t, y * peak, t * peak,
+                ])
+            pairs_out.append((selected, rows))
+        return pairs_out
+
     if cython.compiled:
         cython.declare(coef=cython.double[32])
         for j in range(32):
             coef[j] = self.word_mixer[j]
     else:
         coef = tuple(self.word_mixer[:32])
-    count: Py_ssize_t = len(selected) if training else size - first
-    if training:
-        rows = []
-    # Factor the dot product below so position and dialogue are applied once
-    # per boundary. The feature order is shared with the contrast rows.
     near_bias: float = coef[0] + coef[1] * position + coef[2] * speech
     far_bias: float = coef[10] + coef[11] * position + coef[12] * speech
     far_peak: float = coef[15] + coef[17] * speech
     topic_bias: float = coef[20] + coef[21] * position
-    # x and z are signed sums. Their strongest positive cues are y and t.
     at: Py_ssize_t
-    for at in range(count):
-        w = selected[at] if training else first + at
+    for at in range(size - first):
+        w = first + at
         x, y, z, t = near_sums[w], near_peaks[w], far_sums[w], far_peaks[w]
         topic = totals[w]
         peak = peaks[w]
-        if not (training or y + t + peak or x or z or topic):
+        if not (y + t + peak or x or z or topic):
             continue
         rep = seen[w] >= 0 and w != tag
         hit = share[w]
         evidence = strength[w]
         rate = rates[w]
         spec = specificity[w]
-        if training:
-            rows.append([
-                x, x * position, x * speech, x * hit, x * rep,
-                y, y * rep, y * hit, y * evidence, y * rate,
-                z, z * position, z * speech, z * rep, z * rate,
-                t, t * rep, t * speech, t * rate, t * t,
-                topic, topic * position, topic * rep,
-                peak, peak * rep, peak * rate, peak * spec, peak * peak, peak * evidence,
-                y * t, y * peak, t * peak,
-            ])
-            continue
-
         near = x * (near_bias + coef[3] * hit + coef[4] * rep)
         near += y * (coef[5] + coef[6] * rep + coef[7] * hit + coef[8] * evidence + coef[9] * rate)
         far = z * (far_bias + coef[13] * rep + coef[14] * rate)
@@ -256,14 +911,14 @@ def _context(self, weights: double[::1], first: Py_ssize_t, factor: double[::1],
                        + coef[27] * peak + coef[28] * evidence)
         boost = near + far + doc + coef[29] * y * t + (coef[30] * y + coef[31] * t) * peak
         weights[w - first] *= exp(-6.0 if boost < -6.0 else 6.0 if boost > 6.0 else boost)
-    if training:
-        return selected, rows
+    return None
 
 
 def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, factor: double[::1],
            lift: double[::1], strength: double[::1], share: double[::1], position: float,
-           pooled: double[::1], orders: cython.uchar[::1], past: tuple, target: Py_ssize_t, layout):
-    """Condition recurrence and related-word evidence on what the prefix explains."""
+           pooled: double[::1], orders: cython.uchar[::1], past: tuple, target: Py_ssize_t,
+           layout, matched: dict):
+    """Condition recurrence, discourse, skip, and spectral evidence on what the prefix explains."""
     if cython.compiled:
         cython.declare(w=Py_ssize_t, n=Py_ssize_t, boost=double, prior=double, mass=double,
                        rate=double, burst=double, age=double, pair=double, p=double,
@@ -286,8 +941,8 @@ def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, fact
     speech: cython.bint = quoted
     now: Py_ssize_t = self.position
     beta: double[::1] = self.repeat_mix
-    # A repeated noun and a repeated function word have different base rates.
-    # A repeated pair is most informative when the global model barely knows it.
+
+    # 1. Within-story recurrences, bigram, trigram, other_case
     for w, n in count.items():
         rate = freq[w]
         burst = repeats[w]
@@ -313,11 +968,43 @@ def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, fact
         if alt >= first:
             weights[alt - first] *= exp(beta[19] * log1p(n))
 
-    # Discount skip pairs already explained by a contiguous context or a repeat.
+    # 2. Zero-artifact discourse additions (skip2, case-folded bigram, causal pronouns)
+    if beta[20]:
+        sk2_row = self.skip2.get(before)
+        if sk2_row:
+            for w, n in sk2_row.items():
+                weights[w - first] *= exp(beta[20] * log1p(n) * (1.0 - share[w]))
+    if beta[21]:
+        lbi_row = self.lower_bigram.get(self.last_lower)
+        if lbi_row:
+            names = self.names
+            l2i = self.lower_to_ids
+            for lw, n in lbi_row.items():
+                lc = beta[21] * log1p(n)
+                for w in l2i.get(lw, ()):
+                    if w not in followers and w not in names:
+                        weights[w - first] *= exp(lc)
+    if beta[22] or beta[23]:
+        tot_g = self.masc_ev + self.fem_ev
+        if beta[22] and tot_g > 0.3:
+            lm = beta[22] * log(((self.masc_ev + 1.2) / (tot_g + 2.4)) / 0.5)
+            lf = beta[22] * log(((self.fem_ev + 1.2) / (tot_g + 2.4)) / 0.5)
+            em_v = exp(lm)
+            ef_v = exp(lf)
+            for w in self.masc_pro:
+                weights[w - first] *= em_v
+            for w in self.fem_pro:
+                weights[w - first] *= ef_v
+        if beta[23] and (self.plur_ev + tot_g) > 0.3:
+            lp = beta[23] * log(((self.plur_ev + 0.8) / (self.plur_ev + tot_g + 2.4)) / 0.3333333333333333)
+            ep_v = exp(lp)
+            for w in self.plur_pro:
+                weights[w - first] *= ep_v
+
+    # 3. Skip pairs
     near, far, pairs, fallback = self.skips
     row = pairs.get((h[-3], h[-1]))
     if row is None:
-        # Generalize only a missing pair, so we never count a pair twice.
         row = fallback.get((groups[h[-3]], groups[h[-1]]), ())
     hint_rows = near.get(h[-2], ()), far.get(h[-3], ()), row
     beta = self.skip_mix
@@ -332,8 +1019,8 @@ def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, fact
                 boost += beta[4] + beta[5] * rate
             weights[w - first] *= exp(cue * boost)
 
+    # 4. Pooled name bucket
     if self.names:
-        # A story with several characters needs more probability for names.
         beta = self.name_mix
         boost = (2.17 + beta[1]) * log1p(len(self.mentions)) - 0.25 + beta[0]
         boost += beta[2] * bool(self.mentions) + beta[3] * speech + beta[4] * position
@@ -341,10 +1028,20 @@ def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, fact
         boost += 0.17 * lift[group] - 0.11 * strength[tag]
         weights[tag - first] *= exp(boost)
 
-    pair_rows = _context(self, weights, first, factor, share, strength, position, speech, past, target)
-    if pair_rows:
-        self._collect(pair_rows, h, speech, position, lift, pooled, strength, share, orders,
-                      hint_rows, layout)
+    # 5. Multi-band cue context + Spectral Document SVD & EM K=16
+    prep = _spectral_prepare(self)
+    pair_list = _context(self, weights, first, factor, share, strength, position, speech, past, target)
+    if pair_list:
+        V = len(weights)
+        for pair_rows in pair_list:
+            sel = pair_rows[0]
+            spec_pair = (_spectral_for_word(self, sel[0], first, V, prep),
+                         _spectral_for_word(self, sel[1], first, V, prep))
+            self._collect(pair_rows, h, speech, position, lift, pooled, strength, share, orders,
+                          hint_rows, layout, matched, spec_pair)
+    elif not target:
+        _apply_spectral(self, weights, first, share, position, prep)
+
     if self.names:
         mass = weights[tag - first]
         prior = 0.05 * mass if self.mentions else mass
@@ -376,22 +1073,32 @@ def _marginalize(pairs, weights: double[::1], factor: double[::1]):
 
 def _punctuation(self, weights: double[::1], factor: double[::1],
                  previous: Py_ssize_t, speech: cython.bint, target: Py_ssize_t):
-    """Adjust separator scores for sentence length, dialogue and past usage."""
+    """Adjust separator scores for sentence/paragraph cadence, dialogue, and story style."""
     if cython.compiled:
-        cython.declare(x=double[48], i=Py_ssize_t, j=Py_ssize_t, w=Py_ssize_t,
+        cython.declare(x=double[60], i=Py_ssize_t, j=Py_ssize_t, w=Py_ssize_t,
                        stop=double, comma=double, line=double, quote=double, question=double,
-                       shout=double, apos=double, seen=double, pair=double, score=double,
-                       space=double, prob=double, mass=double)
+                       shout=double, apos=double, dbl_line=double, seen=double, pair=double,
+                       score=double, space=double, prob=double, mass=double,
+                       g_burst=double, same_eos=double, age_rec=double,
+                       w_since_eos=Py_ssize_t, eos_cnt=Py_ssize_t, n_iter=Py_ssize_t)
     else:
-        x = [0.0] * 48
+        x = [0.0] * 60
     first: Py_ssize_t = SPACE
     training: cython.bint = target != 0
+    mass = 0.0
+    for i in range(len(weights)):
+        mass += weights[i] * factor[first + i]
+    if not mass:
+        return
+    sampled = []
     if training:
-        other = _choice(self, weights, first, factor)
-        if not other or other == target:
+        for _ in range(2):
+            other = _choice(self, weights, first, factor)
+            if other and other != target:
+                sampled.append(target)
+                sampled.append(other)
+        if not sampled:
             return
-        selected = (target, other)
-        rows = []
     coeff: double[::1] = self.gap_mixer
     counts: list = self.delimiters
     symbols: list = self.symbols
@@ -399,7 +1106,8 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
     style: list = self.style
     words: Py_ssize_t = self.position
     position: float = log((words + 10) / 100)
-    sentence: float = log1p(words - self.stop)
+    w_since_eos = words - self.stop
+    sentence: float = log1p(w_since_eos)
     clause: float = log1p(words - self.pause)
     length: float = log1p(len(self.prefix))
     title: float = self.prefix.istitle()
@@ -411,18 +1119,37 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
     commas: float = log1p(style[1])
     questions: float = log1p(style[4])
     shouts: float = log1p(style[5])
-    mass = 0.0
-    for i in range(len(weights)):
-        mass += weights[i] * factor[first + i]
-    if not mass:
-        return
-    for i in range(2 if training else len(weights)):
-        w = selected[i] if training else first + i
+
+    # Enhanced paragraph, burstiness, quote-length, and Beta-Binomial style cues
+    gap_burst: list = self.gap_burst
+    eos_len_lift: float = self.eos_len_lift[31 if w_since_eos + 1 > 31 else w_since_eos + 1]
+    nl_sent_lift: float = self.nl_sent_lift[15 if self.sents_since_nl > 15 else self.sents_since_nl]
+    eos_cnt = style[0]
+    nl_story: float = log(((self.nl_eos_seen + 1.5 * self.base_nl) / (eos_cnt + 1.5)) / self.base_nl)
+    nnl_story: float = log(((self.nnl_seen + 1.5 * self.base_nnl) / (eos_cnt + 1.5)) / self.base_nnl)
+    excl_story: float = log(((style[5] + 2.0 * self.base_excl) / (eos_cnt + 2.0)) / self.base_excl)
+    quest_story: float = log(((style[4] + 2.0 * self.base_quest) / (eos_cnt + 2.0)) / self.base_quest)
+    quote_story: float = log(((style[3] + 2.0 * self.base_quote) / (eos_cnt + 2.0)) / self.base_quote)
+    cq_len: float = (log1p(self.words_in_quote + 1) - 1.8) if speech else 0.0
+    oq_eos: float = 1.0 if ((not speech) and (w_since_eos + 1) >= 4) else 0.0
+    last_eos: Py_ssize_t = self.last_eos
+    last_seen_eos: dict = self.last_seen_eos
+
+    n_iter = len(sampled) if training else len(weights)
+    rows = [] if training else None
+    for i in range(n_iter):
+        w = sampled[i] if training else first + i
         space = w == first
-        stop, comma, line, quote, question, shout, apos = symbols[w]
+        stop, comma, line, quote, question, shout, apos, dbl_line = symbols[w]
         seen = log1p(counts[w])
         pair = log1p(followers.get(w, 0))
         prob = log(max(1e-6, weights[w - first] * factor[w] / mass))
+        g_burst = (gap_burst[w] * seen) if w > first else 0.0
+        same_eos = 1.0 if (stop and w == last_eos) else 0.0
+        if stop and w in last_seen_eos:
+            age_rec = 1.0 / (1.0 + 0.1 * (eos_cnt - last_seen_eos[w]))
+        else:
+            age_rec = 0.0
         x[:] = [
             prob, prob * prob, prob * speech, prob * sentence, prob * position, prob * pair,
             space, space * length, space * title, space * recent, space * short,
@@ -433,16 +1160,20 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
             line, line * lines, line * endings, line * position, line * speech,
             quote, quote * quotes, quote * speech, quote * position, quote * sentence,
             question, question * questions, shout, shout * shouts, apos, apos * speech,
+            g_burst, same_eos, stop * eos_len_lift, line * nl_sent_lift,
+            line * nl_story, dbl_line * nnl_story, shout * excl_story, question * quest_story,
+            quote * quote_story, quote * cq_len, quote * oq_eos, age_rec,
         ]
         if training:
             rows.append(list(x))
+            if len(rows) == 2:
+                self.contrasts.append([a - b for a, b in zip(rows[0], rows[1])])
+                rows.clear()
         else:
             score = 0.0
-            for j in range(48):
+            for j in range(60):
                 score += x[j] * coeff[j]
-            weights[w - first] *= exp(max(-6.0, min(6.0, score)))
-    if training:
-        self.contrasts.append([a - b for a, b in zip(*rows)])
+            weights[i] *= exp(-6.0 if score < -6.0 else 6.0 if score > 6.0 else score)
 
 
 def next_run(self, target: Py_ssize_t = 0):
@@ -458,7 +1189,6 @@ def next_run(self, target: Py_ssize_t = 0):
     prev, h, q = self._boundary()
     first, lex, cls, uni, ratios, bases, pairs, index, lexical_rows, class_rows = self.models[gap]
 
-    # Combine lexical evidence with the relative lift of its learned class.
     position: float = 0.0 if gap else log((self.position + 10) / 100)
     phase = 0 if gap else min(16, round(4 * log1p(self.position / 10)))
     values = bases[phase][q][:]
@@ -468,7 +1198,6 @@ def next_run(self, target: Py_ssize_t = 0):
     history = tuple(self.alias[w] for w in h)
     orders: cython.uchar[::1] = None if gap else bytearray(first + len(weights))
     word, tail, matched, length = _backoff(lex, history, first + len(weights), lexical_rows, orders)
-    # A lexical context may have supported the class but never this spelling.
     pooled: double[::1] = _buffer(self.class_count)
     if not gap:
         if cython.compiled:
@@ -496,7 +1225,6 @@ def next_run(self, target: Py_ssize_t = 0):
     for i, p, v in ratios:
         probability = group[i] + rem * p
         lift[i] = log(probability / v)
-        # Long class matches and high probability need not coincide.
         order = depth[i]
         support = group[i] / probability
         span = min(2, order) + 0.4 * max(0, order - 2)
@@ -515,19 +1243,16 @@ def next_run(self, target: Py_ssize_t = 0):
     log_tail: float = 2 * log(tail)
     beta = self.lex_mix
     calibration: float = beta[3] * log(rem) + beta[4] * 0.5 * log_tail
+    mc_beta: float = beta[14]
     evidence: float
     relative: float
     reg = self.register[q]
     groups = self.groups
-    # A suffix contributes r times the backoff mass for this word. Keep its
-    # log lift and the fraction already explained for the story adjustment.
     for w in (range(first, first + len(weights)) if cython.compiled else word):
         v = word[w]
         if v:
             r = v / (tail * uni[w])
             if gap:
-                # Reward the count at the longest match. Temper the pooled
-                # lower-order evidence when that suffix is already precise.
                 adj = -0.10 - 0.34 * float(reg[w])
                 evidence = (0.52 - 0.025 * length) * log1p(r)
                 evidence += 0.25 * log1p(matched.get(w, 0))
@@ -547,6 +1272,8 @@ def next_run(self, target: Py_ssize_t = 0):
                 score += beta[11] * pooled[i] + beta[12] * float(reg[w])
                 score *= share[w]
                 score += adj * evidence + order * (beta[0] + beta[13] * freq[w])
+                if mc_beta != 0.0:
+                    score += mc_beta * log1p(matched.get(w, 0))
                 weights[w - first] *= exp(score)
     past = self.past if prev == SPACE else self.past[1:] + (self.alias[prev],)
     if gap:
@@ -555,10 +1282,19 @@ def next_run(self, target: Py_ssize_t = 0):
     else:
         layout = (0.25 * phase, depth, log(tail), log(rem), length) if target else None
         recent = _adapt(self, weights, first, h, q, factor, lift, strength, share,
-                        position, pooled, orders, past, target, layout)
+                        position, pooled, orders, past, target, layout, matched)
     starts = _marginalize(pairs, weights, factor)
     for token, v in recent:
         starts[token[0]] += v
+    if (not gap) and self.oov_mentions:
+        tot_s = sum(starts) or 1.0
+        oov_sum = sum(self.oov_mentions.values())
+        oov_mass = 0.002 * tot_s
+        recent = list(recent)
+        for token, c in self.oov_mentions.items():
+            v = oov_mass * (c / oov_sum)
+            recent.append((token, v))
+            starts[token[0]] += v
     self.following = starts, values, index, factors, recent, prev, h, q
     return self.following
 
@@ -590,7 +1326,7 @@ def run_mass(pool: list, n: Py_ssize_t):
 
 
 def mix_bytes(self, run: dict, end: float, observed: Py_ssize_t):
-    """Calibrate the prefix, spelling and local-copy predictions in log space."""
+    """Calibrate prefix, spelling, and local-copy byte distributions in log space."""
     if cython.compiled:
         cython.declare(b=Py_ssize_t, j=Py_ssize_t, v=double, val=double, scale=double,
                        lp=double, lb=double, bonus=double, row=dict, total=double,
@@ -675,13 +1411,10 @@ def mix_bytes(self, run: dict, end: float, observed: Py_ssize_t):
     a: float = (1 - escape) / p_sum
     share: float = escape / char_sum
 
-    # The two moving averages only see past outcomes within this story.
     boundary: float = end / total if total else end
     history = self.advantage
     age = self.confidence
     quoted: cython.bint = self.quoted
-    # Form the uncalibrated byte distribution. At training time sample
-    # from this distribution before using the observed byte as a label.
     for b in range(256):
         p[b] = a * p[b] + share * char[b]
     training: cython.bint = observed >= 0
@@ -729,8 +1462,6 @@ def mix_bytes(self, run: dict, end: float, observed: Py_ssize_t):
             space = b == 32
             drop = high[b] - depth
             freq = log1p(hit[b])
-            # Each channel's log probability interacts with prefix-only
-            # reliability signals. Use the same features for fitting and scoring.
             x[:] = [
                 lp * lp, lb * lb, lp * lb, copied * lb, copied * lp,
                 missing * lp, missing * lb, switch, switch * lp, 65 <= b <= 90,
@@ -753,7 +1484,7 @@ def mix_bytes(self, run: dict, end: float, observed: Py_ssize_t):
             bonus = 0.0
             for j in range(64):
                 bonus += coef[j] * x[j]
-            val *= exp(max(-6.0, min(6.0, bonus)))
+            val *= exp(-6.0 if bonus < -6.0 else 6.0 if bonus > 6.0 else bonus)
         out[b] = val
         norm += val
     if training:
@@ -761,6 +1492,5 @@ def mix_bytes(self, run: dict, end: float, observed: Py_ssize_t):
         self.forecast = None, share
         return
     probs = [out[b] / norm for b in range(256)]
-    # Keep the pre-calibration probabilities in p for the spelling posterior.
     self.forecast = probs[:], share
     return probs

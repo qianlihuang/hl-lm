@@ -1,26 +1,52 @@
-"""A word and separator model with causal byte backoff. Optional Cython acceleration."""
+"""Adaptive context-mixing run model with spectral semantics and discourse cadence.
+
+Combines pilot-calibrated word, separator, and byte log-linear mixers with:
+  - multi-band directed word associations (distances 4..10 and 11..40) + document cues,
+  - centered low-rank Document SVD (LSA/PCA, R=64 int8) and K=16 EM topic mixture,
+  - story-level paragraph/quote cadence & separator burstiness,
+  - within-story phrase copy, case-folded bigrams, causal pronoun binding, and OOV cache.
+"""
 import lzma
 import pickle
 import re
 from array import array
 from collections import Counter, defaultdict
-from math import exp, log, sqrt
+from math import exp, log, log1p, sqrt
 from random import Random
 
-from ._learn import BYTE_DIM, GAP_DIM, WORD_DIM, collect_word, fit, prior_features
+from ._learn import BYTE_DIM, GAP_DIM, WORD_DIM, collect_word, fit_logistic, prior_features
 from ._runs import (
-    BOS, SPACE, UNK, byte_buffers, columns, cue_rows, filter_pool, index_rows,
-    mix_bytes, next_run, run_mass, start_pool,
+    BOS, SPACE, UNK, byte_buffers, columns, cue_rows, filter_pool,
+    fit_doc_svd, fit_em_topics, index_rows, mix_bytes, next_run, run_mass,
+    start_pool, update_spectral,
 )
 from ._tables import pack, pack_rows, unpack, unpack_rows
 from .interface import BaseHLLM
 
 RUNS = re.compile(rb'[A-Za-z]+|[^A-Za-z]+')
 START = (BOS,) * 6
-# Minimum count, log-lift weight and prior for the two distances, word pair
-# and its class fallback. Both pair rows use the same smoothing.
 SKIP_PARAMS = ((4, 0.15, 100), (4, 0.17, 100), (3, 0.075, 8), (3, 0.075, 8))
-FORMAT = b"HL-LM-mix-1\0"
+FORMAT = b"HL-LM-mix-2\0"
+
+# Closed-class lexical cues for causal pronoun gender/plural tracking (generalizes to unseen names).
+MASC_CUES = frozenset({
+    b"boy", b"man", b"dad", b"daddy", b"father", b"brother", b"prince", b"king",
+    b"uncle", b"grandpa", b"grandfather", b"son",
+    b"he", b"He", b"him", b"Him", b"his", b"His", b"himself",
+})
+FEM_CUES = frozenset({
+    b"girl", b"woman", b"mom", b"mommy", b"mother", b"sister", b"princess", b"queen",
+    b"aunt", b"grandma", b"grandmother", b"daughter", b"fairy",
+    b"she", b"She", b"her", b"Her", b"hers", b"herself",
+})
+PLUR_CUES = frozenset({
+    b"they", b"They", b"them", b"Them", b"their", b"Their", b"friends", b"both",
+    b"two", b"three", b"children", b"kids", b"parents", b"brothers", b"sisters",
+    b"animals", b"birds", b"toys",
+})
+MASC_PRO = frozenset({b"he", b"He", b"him", b"Him", b"his", b"His", b"himself"})
+FEM_PRO = frozenset({b"she", b"She", b"her", b"Her", b"hers", b"Hers", b"herself"})
+PLUR_PRO = frozenset({b"they", b"They", b"them", b"Them", b"their", b"Their", b"theirs", b"themselves"})
 
 
 def _classes(sequences, first, size):
@@ -107,7 +133,6 @@ def _prune_cues(rows, totals, rates, limit):
                     scores.append((-abs(lift) * n**0.25, w))
         if scores:
             selected = sorted(w for _, w in sorted(scores)[:limit])
-            # Keep the original denominator, including discarded pairs.
             kept[u, total] = {w: row[w] for w in selected}
     return kept
 
@@ -131,7 +156,7 @@ def _recurrence(counts, documents, n_stories, first, size):
     burst = [0.0] * size
     for w in range(first, size):
         docs = documents[w]
-        if not docs:  # Names share a single history and recurrence prior.
+        if not docs:
             continue
         rate = counts[w] / n_stories
         repeats = (counts[w] - docs + 2 + 4 * rate) / (docs + 10)
@@ -154,8 +179,138 @@ def _associations(seqs, alias, first, raw, near, far):
                     row[w] = row.get(w, 0) + 1
             h.append(w)
             del h[0]
-
     return _prune_cues(enumerate(rows), None, raw, 384)
+
+
+def _fit_gap_aux(seqs, tokens, first):
+    """Fit story-level separator burstiness and sentence/paragraph cadence lifts."""
+    eos_ids = {i for i in range(SPACE, first) if tokens[i] and any(c in tokens[i] for c in b".!?")}
+    nl_ids = {i for i in range(SPACE, first) if tokens[i] and b"\n" in tokens[i]}
+    nnl_ids = {i for i in range(SPACE, first) if tokens[i] and b"\n\n" in tokens[i]}
+    excl_ids = {i for i in range(SPACE, first) if tokens[i] and b"!" in tokens[i]}
+    quest_ids = {i for i in range(SPACE, first) if tokens[i] and b"?" in tokens[i]}
+    quote_ids = {i for i in range(SPACE, first) if tokens[i] and b'"' in tokens[i]}
+
+    gap_counts = Counter()
+    gap_docs = Counter()
+    len_eos = [0] * 32
+    len_tot = [0] * 32
+    sent_nl = [0] * 16
+    sent_eos = [0] * 16
+    tot_eos = tot_nl = tot_nnl = tot_excl = tot_quest = tot_quote = tot_gaps = 0
+
+    for seq in seqs:
+        seen_gaps = set()
+        w_since_eos = 0
+        s_since_nl = 0
+        for w in seq:
+            if w >= first or w == UNK:
+                w_since_eos += 1
+            elif w >= SPACE:
+                tot_gaps += 1
+                if w > SPACE:
+                    gap_counts[w] += 1
+                    seen_gaps.add(w)
+                b = min(31, w_since_eos)
+                len_tot[b] += 1
+                if w in quote_ids:
+                    tot_quote += 1
+                if w in excl_ids:
+                    tot_excl += 1
+                if w in quest_ids:
+                    tot_quest += 1
+                if w in eos_ids:
+                    tot_eos += 1
+                    len_eos[b] += 1
+                    sb = min(15, s_since_nl)
+                    sent_eos[sb] += 1
+                    if w in nl_ids:
+                        tot_nl += 1
+                        sent_nl[sb] += 1
+                        if w in nnl_ids:
+                            tot_nnl += 1
+                        s_since_nl = 0
+                    else:
+                        s_since_nl += 1
+                    w_since_eos = 0
+                elif w in nl_ids:
+                    tot_nl += 1
+                    if w in nnl_ids:
+                        tot_nnl += 1
+                    s_since_nl = 0
+        gap_docs.update(seen_gaps)
+
+    n_stories = max(len(seqs), 1)
+    gap_burst = [0.0] * first
+    for gid in range(SPACE + 1, first):
+        d = gap_docs[gid]
+        if d > 0:
+            rate = gap_counts[gid] / n_stories
+            rep = (gap_counts[gid] - d + 2 + 4 * rate) / (d + 10)
+            gap_burst[gid] = log(rep / (rate + 0.1))
+
+    base_eos = max(tot_eos / max(tot_gaps, 1), 1e-4)
+    eos_len_lift = [
+        log(((len_eos[b] + 20 * base_eos) / (len_tot[b] + 20)) / base_eos)
+        for b in range(32)
+    ]
+    base_nl = max(tot_nl / max(tot_eos, 1), 1e-4)
+    nl_sent_lift = [
+        log(((sent_nl[b] + 15 * base_nl) / (sent_eos[b] + 15)) / base_nl)
+        for b in range(16)
+    ]
+    bases = (
+        base_nl,
+        max(tot_nnl / max(tot_eos, 1), 1e-4),
+        max(tot_excl / max(tot_eos, 1), 1e-4),
+        max(tot_quest / max(tot_eos, 1), 1e-4),
+        max(tot_quote / max(tot_eos, 1), 1e-4),
+    )
+    return gap_burst, eos_len_lift, nl_sent_lift, bases
+
+
+def _fit_spectral(seqs, first, size, names):
+    """Fit compact int8-quantized Centered Document SVD (R=64) and EM K=16 topics."""
+    n_docs = len(seqs)
+    V = size - first
+    R = 64
+    K = 16
+    # The centrality vector occupies one column in addition to the R semantic axes.
+    if n_docs <= R or V < 96:
+        return None
+    df = Counter()
+    doc_cnts = []
+    for seq in seqs:
+        cnt = Counter()
+        for w in seq:
+            if w >= first and w not in names:
+                cnt[w - first] += 1
+        doc_cnts.append(cnt)
+        df.update(cnt.keys())
+
+    idf = [log((n_docs + 1.0) / (df[w] + 1.0)) for w in range(V)]
+    # Quantize idf to uint16 (1e-3 resolution) so train & load match bit-for-bit
+    idf_q = array('H', (min(65535, int(round(x * 1000.0))) for x in idf))
+    idf_d = [q * 0.001 for q in idf_q]
+
+    # Build L2-normalized TF-IDF CSR for SVD and sublinear-TF CSR for EM
+    svd_ptr = array('i', [0])
+    svd_w = array('i')
+    svd_c = array('d')
+    em_c = array('d')
+    for cnt in doc_cnts:
+        sq = sum((log1p(c) * idf_d[w]) ** 2 for w, c in cnt.items()) or 1.0
+        inv = 1.0 / sqrt(sq)
+        for wi, c in cnt.items():
+            lc = log1p(c)
+            svd_w.append(wi)
+            svd_c.append(lc * idf_d[wi] * inv)
+            em_c.append(lc)
+        svd_ptr.append(len(svd_w))
+
+    v0_q, v0_scale, v_q, v_scales = fit_doc_svd(n_docs, V, R, 9, svd_ptr, svd_w, svd_c)
+    log_pi, em_lr_q = fit_em_topics(n_docs, V, K, 28, 150.0, svd_ptr, svd_w, em_c)
+    return (R, K, bytes(idf_q), v0_q, v0_scale, v_q, v_scales, log_pi, em_lr_q)
 
 
 def _fit(stories):
@@ -174,13 +329,11 @@ def _fit(stories):
     names = {i: freq[w] for i, w in enumerate(tokens) if i >= first and w.istitle() and w != b'I'
              and mid[i] >= 3 and 4 * mid[ids.get(w.lower(), -1)] <= mid[i]}
     if names:
-        # Use a single lexical history for names. Keep the spelling for the story cache.
         label = max(groups) + 1
         tag = min(names)
         for i in names:
             alias[i], groups[i] = tag, label
 
-    # Cue words predict which other words are likely in this document.
     doc_rates, topics = _topics(seqs, first)
     counts, speech, documents = Counter(), Counter(), Counter()
     quotes = {i for i, w in enumerate(tokens) if w and w.count(b'"') % 2}
@@ -222,19 +375,18 @@ def _fit(stories):
         ratios = [(c, prior[c], p) for c, p in marg.items() if p]
         norm = sum(counts[w] for w in active if alias[w] == w) or 1
         raw = {w: counts[w] / norm for w in active}
-        # A fresh word gets a flatter prior. Repetitions are handled by the story cache.
         power, style = (0.83, 0.92) if gap else (0.73, 0.34)
         bases = [[uni.get(w, 0.0)**power * exp(style * reg[w]) for w in active]
                  for reg in register]
         if gap:
-            # Dialogue depends less on class context and more on marginal counts.
             bases[1] = [v * raw[w]**0.10 for w, v in zip(active, bases[1])]
         models.append((active.start, lex, cls, uni, ratios, raw, bases))
 
     raw = models[0][5]
     bands = [_associations(seqs, alias, first, raw, near, far) for near, far in ((4, 10), (11, 40))]
+    gap_aux = _fit_gap_aux(seqs, tokens, first)
+    spectral = _fit_spectral(seqs, first, len(tokens), names)
 
-    # Repeated suffixes stop updating shorter contexts once their extension is known.
     chars = defaultdict(dict)
     for s in stories:
         h = b''
@@ -248,23 +400,20 @@ def _fit(stories):
     byte_table = {h: dict(sorted(row.items())) for h, row in sorted(chars.items())
                   if len(h) <= 5 or sum(row.values()) > 1}
     tables = [topics, *bands, *skips]
-    return tokens, groups, alias, names, register, burst, doc_rates, tables, models, byte_table
+    return tokens, groups, alias, names, register, burst, doc_rates, gap_aux, spectral, tables, models, byte_table
 
 
 class HLLM(BaseHLLM):
-    """Calibrate word, separator and byte distributions from training prefixes."""
+    """Calibrate word, separator, and byte distributions from held-out training prefixes."""
 
     def train(self, stories):
-        # Only the temporary pilot sees labeled contrasts. Fit its run and byte
-        # corrections on disjoint subsets of the remaining training stories.
-        # Then estimate the count tables again using the entire training set.
         order = list(stories)
         Random(71231).shuffle(order)
         split = len(order) * 4 // 5
-        run_end = split + min(800, len(order) // 10)
-        byte_end = run_end + min(512, len(order) // 10)
+        run_end = split + min(1400, len(order) // 10)
+        byte_end = run_end + min(768, len(order) // 10)
         mixers = None
-        if run_end > split:
+        if run_end > split and len(order) >= 64:
             pilot = HLLM()
             pilot._install(_fit(order[:split]))
             pilot.rng = Random(42)
@@ -276,7 +425,7 @@ class HLLM(BaseHLLM):
         self._install(_fit(stories), mixers)
 
     def _fit_runs(self, stories):
-        """Sample an alternative for each known run before committing the run."""
+        """Sample negatives for each known run before committing the run."""
         words, gaps = [], []
         for story in stories:
             self.reset()
@@ -291,17 +440,17 @@ class HLLM(BaseHLLM):
                 self._commit(w, h, q)
                 self.prefix = run
                 self.following = None
-        return fit(words, WORD_DIM), fit(gaps, GAP_DIM)
+        return fit_logistic(words, WORD_DIM, ridge=80.0), fit_logistic(gaps, GAP_DIM, ridge=60.0)
 
     def _fit_bytes(self, stories):
-        """Use the fitted word mixer to predict a separate slice of training data."""
+        """Use the fitted word and gap mixers to calibrate byte mixing on a disjoint slice."""
         self.contrasts = []
         for story in stories:
             self.reset()
             for byte in story:
                 self._predict(byte)
                 self.update(byte)
-        return fit(self.contrasts, BYTE_DIM)
+        return fit_logistic(self.contrasts, BYTE_DIM, ridge=60.0)
 
     def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -326,22 +475,25 @@ class HLLM(BaseHLLM):
         return model
 
     def _install(self, state, mixers=None):
-        """Build the same in-memory indexes after training and after loading."""
+        """Build identical in-memory indexes after training and after loading."""
         if mixers is None:
             mixers = [array('d', [0.0]) * n for n in (WORD_DIM, GAP_DIM, BYTE_DIM)]
         if tuple(map(len, mixers)) != (WORD_DIM, GAP_DIM, BYTE_DIM):
             raise ValueError("Incompatible mixer sizes. Retrain the model.")
         self.word_mixer, self.gap_mixer, self.byte_mixer = mixers
-        # The first 32 coefficients weight context cues in _runs._context.
-        # The remaining blocks follow the order in _learn.collect_word.
+        # Block layout matching _learn.collect_word and _runs:
+        #   0..31: _context (32), 32..43: prior/decay (12), 44..49: class (6),
+        #  50..64: lex (15), 65..88: repeat/discourse (24), 89..95: skip (7),
+        #  96..100: name (5), 101..110: spectral SVD + EM (10).
         self.class_mix = self.word_mixer[44:50]
-        self.lex_mix = self.word_mixer[50:64]
-        self.repeat_mix = self.word_mixer[64:84]
-        self.skip_mix = self.word_mixer[84:91]
-        self.name_mix = self.word_mixer[91:]
+        self.lex_mix = self.word_mixer[50:65]
+        self.repeat_mix = self.word_mixer[65:89]
+        self.skip_mix = self.word_mixer[89:96]
+        self.name_mix = self.word_mixer[96:101]
+        self.spectral_mix = self.word_mixer[101:111]
         self.state = state
         (tokens, self.groups, self.alias, names, self.register, self.burst,
-         doc_rates, tables, models, self.chars) = state
+         doc_rates, gap_aux, spectral, tables, models, self.chars) = state
         topics, near, far, *skips = tables
         self.ids = {w: i for i, w in enumerate(tokens)}
         total = sum(names.values())
@@ -349,13 +501,107 @@ class HLLM(BaseHLLM):
         self.names = {w: c / total for w, c in names.items()}
         self.tag = min(names, default=UNK)
         self.models = []
-        # The first two IDs are reserved for unknown tokens and start-of-story.
+
+        # Separator symbol flags: (stop, comma, line, quote, question, shout, apos, dbl_line)
         self.symbols = [None, None]
         for token in tokens[SPACE:models[0][0]]:
-            self.symbols.append((any(b in token for b in b'.!?'), b',' in token, b'\n' in token,
-                                 b'"' in token, b'?' in token, b'!' in token, b"'" in token))
+            self.symbols.append((
+                any(b in token for b in b'.!?'), b',' in token, b'\n' in token,
+                b'"' in token, b'?' in token, b'!' in token, b"'" in token,
+                b'\n\n' in token,
+            ))
+        self.gap_burst, self.eos_len_lift, self.nl_sent_lift, g_bases = gap_aux
+        self.base_nl, self.base_nnl, self.base_excl, self.base_quest, self.base_quote = g_bases
+
         self.other_case = [self.ids.get(w.lower() if w.istitle() else w.title(), UNK)
                            if w else UNK for w in tokens]
+        first_word = models[0][0]
+        self.first_word = first_word
+        self.lower_to_ids = defaultdict(list)
+        self.id_to_lower = [b''] * len(tokens)
+        for i in range(first_word, len(tokens)):
+            lw = tokens[i].lower()
+            self.id_to_lower[i] = lw
+            self.lower_to_ids[lw].append(i)
+        self.lower_to_ids = dict(self.lower_to_ids)
+
+        self.masc_cue = {self.ids[w] for w in MASC_CUES if w in self.ids}
+        self.fem_cue = {self.ids[w] for w in FEM_CUES if w in self.ids}
+        self.plur_cue = {self.ids[w] for w in PLUR_CUES if w in self.ids}
+        self.masc_pro = {self.ids[w] for w in MASC_PRO if w in self.ids}
+        self.fem_pro = {self.ids[w] for w in FEM_PRO if w in self.ids}
+        self.plur_pro = {self.ids[w] for w in PLUR_PRO if w in self.ids}
+
+        # Unpack compact int8 spectral tables (Doc SVD R=64 + EM K=16)
+        if spectral is not None:
+            R, K, idf_bytes, v0_q, v0_scale, v_q, v_scales, log_pi, em_lr_q = spectral
+            V = len(tokens) - first_word
+            idf_q = array('H')
+            idf_q.frombytes(idf_bytes)
+            self.doc_R = R
+            self.doc_idf = array('d', (q * 0.001 for q in idf_q))
+            v0_arr = array('f', [0.0]) * V
+            for j in range(V):
+                bv = v0_q[j]
+                if bv >= 128:
+                    bv -= 256
+                v0_arr[j] = bv * v0_scale
+            self.doc_v0 = v0_arr
+            V_proj = array('d', [0.0]) * (V * R)
+            V_score = array('f', [0.0]) * (V * R)
+            for r in range(R):
+                sc = v_scales[r]
+                roff = r * V
+                for j in range(V):
+                    bv = v_q[roff + j]
+                    if bv >= 128:
+                        bv -= 256
+                    V_proj[j * R + r] = bv * sc
+            tau2 = 0.02 * 0.02
+            for j in range(V):
+                off = j * R
+                nrm2 = 0.0
+                for r in range(R):
+                    val = V_proj[off + r]
+                    nrm2 += val * val
+                inv = 1.0 / sqrt(nrm2 + tau2)
+                for r in range(R):
+                    V_score[off + r] = V_proj[off + r] * inv
+            self.doc_V_proj = V_proj
+            self.doc_V_score = V_score
+
+            self.em_K = K
+            self.em_log_pi = list(log_pi)
+            # Store transposed [V * K] float32 for L1-cache-contiguous access per word j!
+            em_lr = array('d', [0.0]) * (V * K)
+            em_rat = array('f', [0.0]) * (V * K)
+            inv_q = 6.0 / 127.0
+            for k in range(K):
+                koff = k * V
+                for j in range(V):
+                    bv = em_lr_q[koff + j]
+                    if bv >= 128:
+                        bv -= 256
+                    val = bv * inv_q
+                    em_lr[j * K + k] = val
+                    em_rat[j * K + k] = exp(val)
+            self.em_log_ratio = em_lr
+            self.em_ratios = em_rat
+            self.doc_ug = array('d', [0.0]) * R
+            self.doc_ul = array('d', [0.0]) * R
+            self.doc_ucomb = array('d', [0.0]) * R
+            self.em_ps = array('d', [0.0]) * K
+            self.em_act_k = array('i', [0]) * K
+            self.em_act_p = array('d', [0.0]) * K
+        else:
+            self.doc_R = 0
+            self.em_K = 0
+            self.doc_V_proj = array('d', [0.0])
+            self.doc_vec = array('d', [0.0])
+            self.loc_vec = array('d', [0.0])
+            self.em_log_ratio = array('d', [0.0])
+            self.em_logp = array('d', [0.0])
+
         for first, lex, cls, uni, ratios, raw, bases in models:
             index = defaultdict(list)
             pairs = []
@@ -365,8 +611,6 @@ class HLLM(BaseHLLM):
                 index[token[0]].append((token, j, self.groups[first + j]))
             decay = self.burst.copy()
             if first != SPACE:
-                # Calibrate the fresh-word prior once, before caching position bins.
-                # Compare token frequency with diversity of left contexts.
                 self.specificity = [0.0] * len(tokens)
                 bases = [row.copy() for row in bases]
                 self.prior_features = [[None] * len(tokens) for _ in range(2)]
@@ -412,14 +656,31 @@ class HLLM(BaseHLLM):
         self.count = {}
         self.bigram = defaultdict(dict)
         self.trigram = defaultdict(dict)
+        self.skip2 = defaultdict(dict)
+        self.lower_bigram = defaultdict(dict)
+        self.last_lower = b''
+        self.masc_ev = self.fem_ev = self.plur_ev = 0.0
+        self.oov_mentions = {}
         self.seen = array('i', [-1]) * len(self.groups)
         self.mentions = {}
         self.topic = array('d', [0.0]) * len(self.groups)
         self.peaks = array('d', [0.0]) * len(self.groups)
         self.position = self.stop = self.pause = 0
-        self.style = [0] * 7  # Counts for the seven separator flags in self.symbols.
+        self.sents_since_nl = 0
+        self.words_in_quote = 0
+        self.nl_eos_seen = 0
+        self.nnl_seen = 0
+        self.last_eos = -1
+        self.last_seen_eos = {}
+        self.style = [0] * 8
         self.delimiters = [0] * len(self.symbols)
         self.separators = defaultdict(dict)
+        if self.doc_R > 0:
+            self.doc_vec = array('d', [0.0]) * self.doc_R
+            self.loc_vec = array('d', [0.0]) * self.doc_R
+        if self.em_K > 0:
+            self.em_logp = array('d', self.em_log_pi)
+        self.em_n = 0
         self.prefix = self.suffix = b''
         self.pool = []
         self.local = {}
@@ -453,7 +714,6 @@ class HLLM(BaseHLLM):
             for b, v in enumerate(starts):
                 if v:
                     run[b] = run.get(b, 0.0) + scale * v
-
         return mix_bytes(self, run, end, observed)
 
     def update(self, byte):
@@ -464,14 +724,12 @@ class HLLM(BaseHLLM):
         score = log(probs[byte])
         self.advantage = 0.92 * self.advantage + 0.08 * (log(base[byte]) - score)
         self.confidence = 0.97 * self.confidence + 0.03 * score
-        # Posterior probability of the byte model, with a small chance of switching.
         self.escape = 0.999 * (share * char[byte] / probs[byte]) + 0.0001
         for n in range(2, len(self.suffix) + 1):
             row = self.local.setdefault(self.suffix[-n:], {})
             row[byte] = row.get(byte, 0) + 1
         piece = bytes([byte])
         self.suffix = (self.suffix + piece)[-9:]
-        # A change of run type commits exactly one previously hypothetical boundary.
         if not self.prefix or self.prefix.isalpha() != piece.isalpha():
             _, weights, index, factor, recent, w, h, q = self._next_run()
             self._commit(w, h, q)
@@ -496,8 +754,44 @@ class HLLM(BaseHLLM):
                 self.mentions[self.prefix] = self.mentions.get(self.prefix, 0.0) + 1
             elif w:
                 self.count[w] = self.count.get(w, 0) + 1
-                for row in (self.bigram[self.history[-1]], self.trigram[self.history[-2:]]):
+                for row in (self.bigram[self.history[-1]], self.trigram[self.history[-2:]],
+                            self.skip2[self.history[-2]]):
                     row[w] = row.get(w, 0) + 1
+                if w >= self.first_word and (self.doc_R > 0 or self.em_K > 0):
+                    j = w - self.first_word
+                    c_now = self.count[w]
+                    dw_c = log1p(c_now) - log1p(c_now - 1)
+                    idf_j = self.doc_idf[j] if self.doc_R > 0 else 0.0
+                    update_spectral(
+                        self.doc_R, self.em_K, j, dw_c, idf_j,
+                        self.doc_V_proj, self.doc_vec, self.loc_vec,
+                        self.em_log_ratio, self.em_logp,
+                    )
+                    if self.em_K > 0:
+                        self.em_n += 1
+            elif len(self.prefix) >= 2:
+                # Dynamic OOV repeat cache (helps unseen words and unfamiliar names)
+                for tok_k in self.oov_mentions:
+                    self.oov_mentions[tok_k] *= 0.95
+                self.oov_mentions[self.prefix] = self.oov_mentions.get(self.prefix, 0.0) + 1.0
+
+            lw = self.prefix.lower()
+            if self.last_lower:
+                lb = self.lower_bigram[self.last_lower]
+                lb[lw] = lb.get(lw, 0) + 1
+            self.last_lower = lw
+
+            if w in self.masc_cue:
+                self.masc_ev = 0.92 * self.masc_ev + (1.5 if w in self.masc_pro else 1.0)
+                self.fem_ev *= 0.92
+            elif w in self.fem_cue:
+                self.fem_ev = 0.92 * self.fem_ev + (1.5 if w in self.fem_pro else 1.0)
+                self.masc_ev *= 0.92
+            if w in self.plur_cue:
+                self.plur_ev = 0.95 * self.plur_ev + 1.0
+
+            if self.quoted:
+                self.words_in_quote += 1
             self.seen[w] = self.position
             self.position += 1
         elif w >= SPACE:
@@ -508,8 +802,24 @@ class HLLM(BaseHLLM):
             if w != SPACE:
                 for i, value in enumerate(symbols):
                     self.style[i] += value
+                if symbols[3] and not q:
+                    self.words_in_quote = 0
                 if symbols[0]:
                     self.stop = self.position
+                    self.last_eos = w
+                    self.last_seen_eos[w] = self.style[0]
+                    if symbols[2]:
+                        self.nl_eos_seen += 1
+                        if symbols[7]:
+                            self.nnl_seen += 1
+                        self.sents_since_nl = 0
+                    else:
+                        self.sents_since_nl += 1
+                elif symbols[2]:
+                    self.nl_eos_seen += 1
+                    if symbols[7]:
+                        self.nnl_seen += 1
+                    self.sents_since_nl = 0
                 if symbols[0] or symbols[1]:
                     self.pause = self.position
         if w != SPACE:

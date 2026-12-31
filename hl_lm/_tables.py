@@ -1,4 +1,4 @@
-"""Lossless storage for the sorted count rows built by _grams and _fit."""
+"""Lossless storage for sorted count tables and sparse cue rows."""
 from functools import lru_cache
 
 
