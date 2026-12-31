@@ -2,18 +2,25 @@
 import lzma
 import pickle
 import re
+from array import array
 from collections import Counter, defaultdict
 from math import exp, log, sqrt
+from random import Random
 
-from ._runs import UNK, BOS, SPACE, columns, next_run
-from ._tables import pack, unpack
+from ._learn import BYTE_DIM, GAP_DIM, WORD_DIM, collect_word, fit, prior_features
+from ._runs import (
+    BOS, SPACE, UNK, byte_buffers, columns, cue_rows, filter_pool, index_rows,
+    mix_bytes, next_run, run_mass, start_pool,
+)
+from ._tables import pack, pack_rows, unpack, unpack_rows
 from .interface import BaseHLLM
 
+RUNS = re.compile(rb'[A-Za-z]+|[^A-Za-z]+')
 START = (BOS,) * 6
 # Minimum count, log-lift weight and prior for the two distances, word pair
 # and its class fallback. Both pair rows use the same smoothing.
 SKIP_PARAMS = ((4, 0.15, 100), (4, 0.17, 100), (3, 0.075, 8), (3, 0.075, 8))
-FORMAT = b"HL-LM-runs-4\0"
+FORMAT = b"HL-LM-mix-1\0"
 
 
 def _classes(sequences, first, size):
@@ -87,29 +94,36 @@ def _grams(seqs, first, code, gap):
     return tables, prior
 
 
+def _prune_cues(rows, totals, rates, limit):
+    """Rank by absolute smoothed log lift, with a preference for well-supported pairs."""
+    kept = {}
+    for u, row in rows:
+        total = totals[u] if totals is not None else sum(row.values())
+        scores = []
+        for w, n in row.items():
+            if n >= 2:
+                lift = log((n + 0.2) / (total * rates[w] + 0.2))
+                if abs(lift) > 0.1:
+                    scores.append((-abs(lift) * n**0.25, w))
+        if scores:
+            selected = sorted(w for _, w in sorted(scores)[:limit])
+            # Keep the original denominator, including discarded pairs.
+            kept[u, total] = {w: row[w] for w in selected}
+    return kept
+
+
 def _topics(seqs, first):
-    """Estimate signed word associations from counts in stories containing a cue."""
-    pairs, df, totals = defaultdict(Counter), Counter(), Counter()
-    for s in seqs:
-        freq = Counter(w for w in s if w >= first)
-        df.update(freq.keys())
-        totals.update(freq)
-        for w in freq:
-            pairs[w].update(freq)
-    out = {}
-    for w, row in sorted(pairs.items()):
-        if df[w] < 8:
-            continue
-        weights = {}
-        for t, n in row.items():
-            if w != t and n >= 4:
-                lift = log((n + 10) / (df[w] * totals[t] / len(seqs) + 10))
-                if abs(lift) > 0.2:
-                    weights[t] = round(lift, 2)
-        top = sorted(weights, key=lambda t: -abs(weights[t]))[:64]
-        if top:
-            out[w] = {t: weights[t] for t in sorted(top)}
-    return out
+    """Estimate document lift from distinct stories, irrespective of repetitions."""
+    pairs, df = defaultdict(Counter), Counter()
+    for seq in seqs:
+        words = sorted({w for w in seq if w >= first})
+        df.update(words)
+        for w in words:
+            pairs[w].update(words)
+    for w, row in pairs.items():
+        del row[w]
+    rates = {w: n / len(seqs) for w, n in sorted(df.items())}
+    return rates, _prune_cues(sorted(pairs.items()), df, rates, 128)
 
 
 def _recurrence(counts, documents, n_stories, first, size):
@@ -125,8 +139,27 @@ def _recurrence(counts, documents, n_stories, first, size):
     return burst
 
 
+def _associations(seqs, alias, first, raw, near, far):
+    """Count directed associations with words at distances near through far."""
+    rows = [{} for _ in alias]
+    for seq in seqs:
+        h = [BOS] * far
+        for token in seq:
+            if token == SPACE:
+                continue
+            w = alias[token]
+            if w >= first:
+                for u in h[:far - near + 1]:
+                    row = rows[u]
+                    row[w] = row.get(w, 0) + 1
+            h.append(w)
+            del h[0]
+
+    return _prune_cues(enumerate(rows), None, raw, 384)
+
+
 def _fit(stories):
-    runs = [re.findall(rb'[A-Za-z]+|[^A-Za-z]+', story) for story in stories]
+    runs = [RUNS.findall(story) for story in stories]
     freq = Counter(w for s in runs for w in s)
     vocab = [w for w, n in freq.most_common() if n >= 2]
     tokens = [None, b'', b' '] + [w for w in vocab if not w.isalpha() and w != b' ']
@@ -148,7 +181,7 @@ def _fit(stories):
             alias[i], groups[i] = tag, label
 
     # Cue words predict which other words are likely in this document.
-    topics = _topics(seqs, first)
+    doc_rates, topics = _topics(seqs, first)
     counts, speech, documents = Counter(), Counter(), Counter()
     quotes = {i for i, w in enumerate(tokens) if w and w.count(b'"') % 2}
     skips = [defaultdict(Counter) for _ in SKIP_PARAMS]
@@ -187,7 +220,7 @@ def _fit(stories):
         for w in active:
             marg[groups[w]] += uni.get(w, 0)
         ratios = [(c, prior[c], p) for c, p in marg.items() if p]
-        norm = sum(counts[w] for w in active) or 1
+        norm = sum(counts[w] for w in active if alias[w] == w) or 1
         raw = {w: counts[w] / norm for w in active}
         # A fresh word gets a flatter prior. Repetitions are handled by the story cache.
         power, style = (0.83, 0.92) if gap else (0.73, 0.34)
@@ -197,6 +230,9 @@ def _fit(stories):
             # Dialogue depends less on class context and more on marginal counts.
             bases[1] = [v * raw[w]**0.10 for w, v in zip(active, bases[1])]
         models.append((active.start, lex, cls, uni, ratios, raw, bases))
+
+    raw = models[0][5]
+    bands = [_associations(seqs, alias, first, raw, near, far) for near, far in ((4, 10), (11, 40))]
 
     # Repeated suffixes stop updating shorter contexts once their extension is known.
     chars = defaultdict(dict)
@@ -211,20 +247,69 @@ def _fit(stories):
             h = (h + bytes([b]))[-8:]
     byte_table = {h: dict(sorted(row.items())) for h, row in sorted(chars.items())
                   if len(h) <= 5 or sum(row.values()) > 1}
-    return tokens, groups, alias, names, topics, skips, register, burst, models, byte_table
+    tables = [topics, *bands, *skips]
+    return tokens, groups, alias, names, register, burst, doc_rates, tables, models, byte_table
 
 
 class HLLM(BaseHLLM):
-    """Alternate letter runs and separator runs, then marginalize over their prefixes."""
+    """Calibrate word, separator and byte distributions from training prefixes."""
 
     def train(self, stories):
-        self._install(_fit(stories))
+        # Only the temporary pilot sees labeled contrasts. Fit its run and byte
+        # corrections on disjoint subsets of the remaining training stories.
+        # Then estimate the count tables again using the entire training set.
+        order = list(stories)
+        Random(71231).shuffle(order)
+        split = len(order) * 4 // 5
+        run_end = split + min(800, len(order) // 10)
+        byte_end = run_end + min(512, len(order) // 10)
+        mixers = None
+        if run_end > split:
+            pilot = HLLM()
+            pilot._install(_fit(order[:split]))
+            pilot.rng = Random(42)
+            word, gap = pilot._fit_runs(order[split:run_end])
+            pilot._install(pilot.state, (word, gap, pilot.byte_mixer))
+            byte_mixer = pilot._fit_bytes(order[run_end:byte_end])
+            mixers = pilot.word_mixer, pilot.gap_mixer, byte_mixer
+            del pilot
+        self._install(_fit(stories), mixers)
+
+    def _fit_runs(self, stories):
+        """Sample an alternative for each known run before committing the run."""
+        words, gaps = [], []
+        for story in stories:
+            self.reset()
+            for run in RUNS.findall(story):
+                gap = self.prefix.isalpha()
+                target = self.alias[self.ids.get(run, UNK)]
+                if target and gap != run.isalpha():
+                    self.contrasts = gaps if gap else words
+                    *_, w, h, q = self._next_run(target)
+                else:
+                    w, h, q = self._boundary()
+                self._commit(w, h, q)
+                self.prefix = run
+                self.following = None
+        return fit(words, WORD_DIM), fit(gaps, GAP_DIM)
+
+    def _fit_bytes(self, stories):
+        """Use the fitted word mixer to predict a separate slice of training data."""
+        self.contrasts = []
+        for story in stories:
+            self.reset()
+            for byte in story:
+                self._predict(byte)
+                self.update(byte)
+        return fit(self.contrasts, BYTE_DIM)
 
     def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
-        *meta, models, chars = self.state
+        *meta, tables, models, chars = self.state
+        rows = [pack_rows(t) for t in tables]
         packed = [(first, pack(lex), pack(cls), *rest) for first, lex, cls, *rest in models]
-        payload = pickle.dumps((*meta, packed, pack(chars)), protocol=5)
+        mixers = self.word_mixer, self.gap_mixer, self.byte_mixer
+        payload = pickle.dumps((mixers, *meta, rows, packed, pack(chars)), protocol=5)
         path.write_bytes(FORMAT + lzma.compress(payload, preset=6))
 
     @classmethod
@@ -234,21 +319,43 @@ class HLLM(BaseHLLM):
         if not raw.startswith(FORMAT):
             raise ValueError("Incompatible artifact. Run scripts/generate.py with --retrain.")
         model = cls()
-        *meta, packed, chars = pickle.loads(lzma.decompress(raw[len(FORMAT):]))
+        mixers, *meta, rows, packed, chars = pickle.loads(lzma.decompress(raw[len(FORMAT):]))
         models = [(first, unpack(lex), unpack(cls), *rest) for first, lex, cls, *rest in packed]
-        model._install((*meta, models, unpack(chars, bytes)))
+        tables = [unpack_rows(row) for row in rows]
+        model._install((*meta, tables, models, unpack(chars, bytes)), mixers)
         return model
 
-    def _install(self, state):
+    def _install(self, state, mixers=None):
+        """Build the same in-memory indexes after training and after loading."""
+        if mixers is None:
+            mixers = [array('d', [0.0]) * n for n in (WORD_DIM, GAP_DIM, BYTE_DIM)]
+        if tuple(map(len, mixers)) != (WORD_DIM, GAP_DIM, BYTE_DIM):
+            raise ValueError("Incompatible mixer sizes. Retrain the model.")
+        self.word_mixer, self.gap_mixer, self.byte_mixer = mixers
+        # The first 32 coefficients weight context cues in _runs._context.
+        # The remaining blocks follow the order in _learn.collect_word.
+        self.class_mix = self.word_mixer[44:50]
+        self.lex_mix = self.word_mixer[50:64]
+        self.repeat_mix = self.word_mixer[64:84]
+        self.skip_mix = self.word_mixer[84:91]
+        self.name_mix = self.word_mixer[91:]
         self.state = state
-        (tokens, self.groups, self.alias, names, self.topics, skips,
-         self.register, self.burst, models, self.chars) = state
+        (tokens, self.groups, self.alias, names, self.register, self.burst,
+         doc_rates, tables, models, self.chars) = state
+        topics, near, far, *skips = tables
         self.ids = {w: i for i, w in enumerate(tokens)}
         total = sum(names.values())
         self.class_count = max(self.groups) + 1
         self.names = {w: c / total for w, c in names.items()}
         self.tag = min(names, default=UNK)
         self.models = []
+        # The first two IDs are reserved for unknown tokens and start-of-story.
+        self.symbols = [None, None]
+        for token in tokens[SPACE:models[0][0]]:
+            self.symbols.append((any(b in token for b in b'.!?'), b',' in token, b'\n' in token,
+                                 b'"' in token, b'?' in token, b'!' in token, b"'" in token))
+        self.other_case = [self.ids.get(w.lower() if w.istitle() else w.title(), UNK)
+                           if w else UNK for w in tokens]
         for first, lex, cls, uni, ratios, raw, bases in models:
             index = defaultdict(list)
             pairs = []
@@ -256,10 +363,37 @@ class HLLM(BaseHLLM):
                 token = tokens[first + j]
                 pairs.append((token[0], self.groups[first + j]))
                 index[token[0]].append((token, j, self.groups[first + j]))
-            bases, pairs, uni = columns(bases, pairs, uni, first, self.burst)
-            self.models.append((first, lex, cls, uni, ratios, bases, pairs, dict(index)))
+            decay = self.burst.copy()
+            if first != SPACE:
+                # Calibrate the fresh-word prior once, before caching position bins.
+                # Compare token frequency with diversity of left contexts.
+                self.specificity = [0.0] * len(tokens)
+                bases = [row.copy() for row in bases]
+                self.prior_features = [[None] * len(tokens) for _ in range(2)]
+                beta = self.word_mixer[32:44]
+                for w in uni:
+                    if w < first:
+                        continue
+                    r, u = log(100 * raw[w]), log(100 * uni[w])
+                    self.specificity[w] = r - u
+                    b = self.burst[w]
+                    variant = log((raw.get(self.other_case[w], 0) + 1e-6) / (raw[w] + 1e-6))
+                    decay[w] = (0.2 - beta[10]) * b - beta[11] * r
+                    for q, row in enumerate(bases):
+                        reg = self.register[q][w]
+                        values = prior_features(r, u, b, reg, tokens[w].istitle(), variant)
+                        self.prior_features[q][w] = values
+                        row[w - first] *= exp(sum(a * x for a, x in zip(beta, values)))
+            bases, pairs, uni = columns(bases, pairs, uni, first, decay)
+            self.models.append((first, lex, cls, uni, ratios, bases, pairs, dict(index),
+                                index_rows(lex), index_rows(cls)))
         first, raw = models[0][0], models[0][5]
-        self.log_freq = [0.0] * first + [log(100 * raw[w]) for w in range(first, len(tokens))]
+        self.log_freq = array('d', [0.0]) * first
+        self.log_freq.extend(log(100 * raw[w]) for w in range(first, len(tokens)))
+        self.specificity = array('d', self.specificity)
+        self.topics = cue_rows(topics, doc_rates, len(tokens), document=True)
+        self.near = cue_rows(near, raw, len(tokens))
+        self.far = cue_rows(far, raw, len(tokens))
         self.skips = []
         for table, (_, power, prior) in zip(skips, SKIP_PARAMS):
             factors = {}
@@ -273,84 +407,63 @@ class HLLM(BaseHLLM):
     def reset(self):
         """Every story starts with an empty cache and the same prior over channels."""
         self.history = START
+        self.past = (BOS,) * 40
         self.quoted = False
         self.count = {}
         self.bigram = defaultdict(dict)
-        self.seen = [None] * len(self.groups)
+        self.trigram = defaultdict(dict)
+        self.seen = array('i', [-1]) * len(self.groups)
         self.mentions = {}
-        self.topic = {}
-        self.position = 0
+        self.topic = array('d', [0.0]) * len(self.groups)
+        self.peaks = array('d', [0.0]) * len(self.groups)
+        self.position = self.stop = self.pause = 0
+        self.style = [0] * 7  # Counts for the seven separator flags in self.symbols.
+        self.delimiters = [0] * len(self.symbols)
+        self.separators = defaultdict(dict)
         self.prefix = self.suffix = b''
         self.pool = []
         self.local = {}
         self.following = self.forecast = None
         self.escape = 0.2
+        self.byte_buffers = byte_buffers()
+        self.advantage = self.confidence = 0.0
+
+    def _boundary(self):
+        gap = self.prefix.isalpha()
+        prev = self.ids.get(self.prefix, UNK if gap else SPACE)
+        if prev == UNK and self.prefix.istitle():
+            prev = self.tag
+        h = self.history if prev == SPACE else self.history[1:] + (prev,)
+        return prev, h, self.quoted ^ bool(self.prefix.count(b'"') % 2)
 
     _next_run = next_run
+    _collect = collect_word
 
     def predict(self):
         """Share next-byte mass between longer tokens and possible run endings."""
         if self.forecast is not None:
             return self.forecast[0][:]
-        n = len(self.prefix)
-        end = 0.0 if n else 1.0
-        run = defaultdict(float)
-        for token, v in self.pool:
-            if len(token) == n:
-                end += v
-            else:
-                run[token[n]] += v
+        return self._predict(-1)
+
+    def _predict(self, observed):
+        run, end = run_mass(self.pool, len(self.prefix))
         if end:
             starts = self._next_run()[0]
             scale = end / (sum(starts) or 1.0)
             for b, v in enumerate(starts):
                 if v:
-                    run[b] += scale * v
+                    run[b] = run.get(b, 0.0) + scale * v
 
-        # After a letter, leave more mass for short spelling contexts. A rare
-        # suffix can otherwise dominate the next byte in an unfamiliar word.
-        in_word = self.prefix.isalpha()
-        discount = 1.8 if in_word else 0.6
-        base, mass = [1e-11] * 256, 1.0
-        for j in range(min(len(self.suffix), 8), -1, -1):
-            row = self.chars.get(self.suffix[-j:] if j else b'')
-            if row:
-                scale = mass / (sum(row.values()) + discount * len(row))
-                for b, v in row.items():
-                    base[b] += scale * v
-                mass = scale * discount * len(row)
-        char = base.copy()
-        match = None
-        for j in range(len(self.suffix), 1, -1):
-            match = self.local.get(self.suffix[-j:])
-            if match:
-                scale = 0.4 / sum(match.values())
-                for b, v in match.items():
-                    char[b] += v * scale
-                break
-        total = sum(run.values())
-        if total:
-            p = [0.003 * x for x in char]
-            for b, v in run.items():
-                p[b] += (v / total)**0.93 * base[b]**0.07
-        else:
-            p = char.copy()
-        if match:
-            scale = 8 * sum(p) / sum(match.values())
-            for b, v in match.items():
-                p[b] *= (1 + v * scale / p[b])**0.075
-        # At a possible word onset the run model has a fresh lexical prior.
-        # Discount spelling here, then update its posterior using this same mix.
-        escape = 0.8 * self.escape if end and not in_word else self.escape
-        a, b = (1 - escape) / sum(p), escape / sum(char)
-        probs = [a * x + b * y for x, y in zip(p, char)]
-        self.forecast = probs[:], char, b
-        return probs
+        return mix_bytes(self, run, end, observed)
 
     def update(self, byte):
         if self.forecast is None:
             self.predict()
-        probs, char, share = self.forecast
+        _, share = self.forecast
+        base, char, probs, _, _ = self.byte_buffers
+        score = log(probs[byte])
+        self.advantage = 0.92 * self.advantage + 0.08 * (log(base[byte]) - score)
+        self.confidence = 0.97 * self.confidence + 0.03 * score
         # Posterior probability of the byte model, with a small chance of switching.
         self.escape = 0.999 * (share * char[byte] / probs[byte]) + 0.0001
         for n in range(2, len(self.suffix) + 1):
@@ -361,28 +474,44 @@ class HLLM(BaseHLLM):
         # A change of run type commits exactly one previously hypothetical boundary.
         if not self.prefix or self.prefix.isalpha() != piece.isalpha():
             _, weights, index, factor, recent, w, h, q = self._next_run()
-            if self.prefix.isalpha():
-                if w and self.seen[w] is None:
-                    for t, v in self.topics.get(w, {}).items():
-                        # Keep signed log evidence so a repeated word can discount it.
-                        lift = self.topic.get(t, 0.0) + 0.18 * v
-                        self.topic[t] = min(1.08, max(-1.08, lift))
-                if w in self.names:
-                    for t in self.mentions:
-                        self.mentions[t] *= 0.9
-                    self.mentions[self.prefix] = self.mentions.get(self.prefix, 0.0) + 1
-                elif w:
-                    self.count[w] = self.count.get(w, 0) + 1
-                    row = self.bigram[self.history[-1]]
-                    row[w] = row.get(w, 0) + 1
-                self.seen[w] = self.position
-                self.position += 1
-            self.history, self.quoted = h, q
-            self.pool = [(tok, weights[i] * factor[c]) for tok, i, c in index.get(byte, ())]
+            self._commit(w, h, q)
+            self.pool = start_pool(index.get(byte, []), weights, factor)
             self.pool.extend((tok, v) for tok, v in recent if tok[0] == byte)
             self.prefix = b''
         else:
             n = len(self.prefix)
-            self.pool = [(tok, v) for tok, v in self.pool if len(tok) > n and tok[n] == byte]
+            self.pool = filter_pool(self.pool, n, byte)
         self.prefix += piece
         self.forecast = self.following = None
+
+    def _commit(self, w, h, q):
+        if self.prefix.isalpha():
+            if w and self.seen[w] < 0:
+                for t, v in self.topics[w]:
+                    self.topic[t] += v
+                    self.peaks[t] = max(self.peaks[t], v)
+            if w in self.names:
+                for t in self.mentions:
+                    self.mentions[t] *= 0.9
+                self.mentions[self.prefix] = self.mentions.get(self.prefix, 0.0) + 1
+            elif w:
+                self.count[w] = self.count.get(w, 0) + 1
+                for row in (self.bigram[self.history[-1]], self.trigram[self.history[-2:]]):
+                    row[w] = row.get(w, 0) + 1
+            self.seen[w] = self.position
+            self.position += 1
+        elif w >= SPACE:
+            symbols = self.symbols[w]
+            self.delimiters[w] += 1
+            row = self.separators[self.history[-1]]
+            row[w] = row.get(w, 0) + 1
+            if w != SPACE:
+                for i, value in enumerate(symbols):
+                    self.style[i] += value
+                if symbols[0]:
+                    self.stop = self.position
+                if symbols[0] or symbols[1]:
+                    self.pause = self.position
+        if w != SPACE:
+            self.past = self.past[1:] + (self.alias[w],)
+        self.history, self.quoted = h, q

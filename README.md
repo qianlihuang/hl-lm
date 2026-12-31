@@ -29,6 +29,7 @@ Evaluated strictly byte-by-byte on the canonical **TinyStoriesV2-GPT4** split (`
 | **5** | **`0.862904`** | 15.38 MiB | 22.45 KiB | 3.2 KB/s | Longer word, class and byte contexts with lossless suffix and continuation coding | `@qianlihuang` | [`005`](records/005_kept_context.json) |
 | **6** | **`0.861295`** | 15.38 MiB | 25.80 KiB | 8.3 KB/s | Word-boundary spelling mix with [Cython run prediction](https://github.com/qianlihuang/hl-lm/pull/6#method) | `@qianlihuang` | [`006`](records/006_boundary_backoff.json) |
 | **7** | **`0.824377`** | 15.68 MiB | 31.74 KiB | 8.1 KB/s | Story recurrence, overlap-discounted cues, and class skip-pair fallback with [Cython run prediction](https://github.com/qianlihuang/hl-lm/pull/7#method) | `@qianlihuang` | [`007`](records/007_story_recurrence.json) |
+| **8** | **`0.784349`** | 17.06 MiB | 64.00 KiB | 7.3 KB/s | [Pairwise logistic mixing](hl_lm/_learn.py) of word, separator and byte predictions with story-level cues | `@Missyinlll` | [`008`](records/008_adaptive_mixing.json) |
 
 *Neural Transformer reference lines (1M / 10M GPT trained strictly on the same `data/train.txt`) coming soon — PRs adding reproducible reference measurements are welcome.*
 
