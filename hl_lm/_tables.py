@@ -1,4 +1,4 @@
-"""Lossless storage for the sorted count rows built by _grams and _fit."""
+"""Lossless storage for sorted count tables and sparse cue rows."""
 from functools import lru_cache
 
 
@@ -89,3 +89,32 @@ def unpack(columns, key_type=tuple):
             row[w] = next(counts)
         table[h] = row
     return table
+
+
+def pack_rows(rows):
+    """Delta-code sorted word IDs in sparse rows without a suffix hierarchy."""
+    keys = []
+    sizes, labels, counts = bytearray(), bytearray(), bytearray()
+    for key, row in rows.items():
+        keys.append(key)
+        _put(sizes, len(row))
+        prev = 0
+        for w, n in row.items():
+            _put(labels, w - prev)
+            _put(counts, n)
+            prev = w
+    return keys, sizes, labels, counts
+
+
+def unpack_rows(columns):
+    keys, *streams = columns
+    sizes, labels, counts = map(_numbers, streams)
+    rows = {}
+    for key in keys:
+        row = {}
+        w = 0
+        for _ in range(next(sizes)):
+            w += next(labels)
+            row[w] = next(counts)
+        rows[key] = row
+    return rows
