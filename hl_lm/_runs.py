@@ -169,7 +169,7 @@ def fit_doc_svd(n_docs: Py_ssize_t, vocab: Py_ssize_t, R: Py_ssize_t, iters: Py_
     if P > n_docs:
         P = n_docs
     if R_tot > P:
-        R_tot = P
+        raise ValueError("Document SVD needs at least R + 1 documents and vocabulary entries")
 
     doc_ptr: cython.int[::1] = doc_ptr_arr
     doc_w: cython.int[::1] = doc_w_arr

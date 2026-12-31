@@ -273,7 +273,10 @@ def _fit_spectral(seqs, first, size, names):
     """Fit compact int8-quantized Centered Document SVD (R=64) and EM K=16 topics."""
     n_docs = len(seqs)
     V = size - first
-    if n_docs < 64 or V < 96:
+    R = 64
+    K = 16
+    # The centrality vector occupies one column in addition to the R semantic axes.
+    if n_docs <= R or V < 96:
         return None
     df = Counter()
     doc_cnts = []
@@ -305,8 +308,6 @@ def _fit_spectral(seqs, first, size, names):
             em_c.append(lc)
         svd_ptr.append(len(svd_w))
 
-    R = 64
-    K = 16
     v0_q, v0_scale, v_q, v_scales = fit_doc_svd(n_docs, V, R, 9, svd_ptr, svd_w, svd_c)
     log_pi, em_lr_q = fit_em_topics(n_docs, V, K, 28, 150.0, svd_ptr, svd_w, em_c)
     return (R, K, bytes(idf_q), v0_q, v0_scale, v_q, v_scales, log_pi, em_lr_q)

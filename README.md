@@ -30,7 +30,7 @@ Evaluated strictly byte-by-byte on the canonical **TinyStoriesV2-GPT4** split (`
 | **6** | **`0.861295`** | 15.38 MiB | 25.80 KiB | 8.3 KB/s | Word-boundary spelling mix with [Cython run prediction](https://github.com/qianlihuang/hl-lm/pull/6#method) | `@qianlihuang` | [`006`](records/006_boundary_backoff.json) |
 | **7** | **`0.824377`** | 15.68 MiB | 31.74 KiB | 8.1 KB/s | Story recurrence, overlap-discounted cues, and class skip-pair fallback with [Cython run prediction](https://github.com/qianlihuang/hl-lm/pull/7#method) | `@qianlihuang` | [`007`](records/007_story_recurrence.json) |
 | **8** | **`0.784349`** | 17.06 MiB | 64.00 KiB | 7.3 KB/s | [Pairwise logistic mixing](hl_lm/_learn.py) of word, separator and byte predictions with story-level cues | `@Missyinlll` | [`008`](records/008_adaptive_mixing.json) |
-| **9** | **`0.776354`** | 17.25 MiB | 102.47 KiB | 3.8 KB/s | Pilot-calibrated word, separator and byte mixing with centered Document SVD, EM topics, discourse cadence and OOV cache | `@Missyinlll`, `@qianlihuang` | [`009`](records/009_adaptive_spectral_mixing.json) |
+| **9** | **`0.776354`** | 17.25 MiB | 102.63 KiB | 3.9 KB/s | Adaptive word, separator and byte mixing with document SVD, EM topics, discourse cues and an OOV cache | `@Missyinlll`, `@qianlihuang` | [`009`](records/009_adaptive_spectral_mixing.json) |
 
 *Neural Transformer reference lines (1M / 10M GPT trained strictly on the same `data/train.txt`) coming soon — PRs adding reproducible reference measurements are welcome.*
 
