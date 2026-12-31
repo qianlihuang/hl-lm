@@ -40,7 +40,7 @@ Inspired by Jiayi Weng's [*Beating Neural Nets with Code*](https://trinkle23897.
 
 ---
 
-## 3. PR Merge Rules (Simple Record-Breaking Mainline)
+## 3. Model PR Merge Rules (Simple Record-Breaking Mainline)
 
 1. **Improve the record**: Your PR must beat current `main` on `val_bpb` by at least **`0.005` bpb** — *or* achieve equal/better `val_bpb` while cutting `artifact_bytes` by ≥ 20% or speeding up `eval_bytes_per_sec` by ≥ 2×.
 2. **Keep it clean (no Franken-ensembles)**: Do not blindly ensemble unrelated past approaches just to scrape tiny deltas. Each merged record should contribute a clear algorithmic or engineering improvement.
@@ -52,3 +52,14 @@ Inspired by Jiayi Weng's [*Beating Neural Nets with Code*](https://trinkle23897.
    ```
 5. **No validation overfitting**: Do not inspect or tune manually on specific `val.txt` stories. Maintainers may verify record PRs on an unpublished held-out split drawn from `TinyStoriesV2-GPT4-train.txt`; PRs that improve `val.txt` while degrading on the held-out split will not be merged.
 6. **Document your idea**: Include a 1–3 sentence explanation of what changed, the exact metrics, and (if applicable) which Coding Agent helped discover it.
+
+## 4. Research environment PRs
+
+Development tools, feedback, reproducible studies and research protocols live in `hl/`. Environment changes have their own review criteria.
+
+1. Keep model code, records, leaderboard entries and benchmark scripts unchanged. Keep research-only tests under `tests/test_hl*.py`. Update contributor docs or CI when needed. Keep development tools out of the runtime package.
+2. Demonstrate the failure or inefficiency, supply an offline regression test and report the effect on the workflow. Use synthetic fixtures or compact aggregates. Exclude raw stories, artifacts, private logs, credentials and machine-specific paths.
+3. Develop on training folds only. Prespecify the comparison and count all attempts. For claims about an entire research environment, compare paired searches with the same agent, starting point and total budget, using independent evaluation. One improved checkpoint proves only a model result.
+4. Run `python3 -m unittest discover -s tests -v`. A research PR does not need a leaderboard entry, an official validation run or the model improvement threshold.
+
+See the [research guide](hl/README.md). Both contribution types preserve the immutable harness and the zero-neural-network boundary at training and inference.

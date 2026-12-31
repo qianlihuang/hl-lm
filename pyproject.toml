@@ -6,3 +6,7 @@ readme = "README.md"
 license = { file = "LICENSE" }
 requires-python = ">=3.10"
 dependencies = []
+
+# Keep research tools, local artifacts and leaderboard data out of the runtime.
+[tool.setuptools.packages.find]
+include = ["hl_lm", "hl_lm.*"]

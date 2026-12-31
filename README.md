@@ -6,7 +6,10 @@ An open, PR-driven benchmark asking a simple question:
 
 Inspired by Jiayi Weng's [*Beating Neural Nets with Code*](https://trinkle23897.github.io/beating-neural-nets/), [`modded-nanogpt`](https://github.com/KellerJordan/modded-nanogpt), and [`parameter-golf`](https://github.com/openai/parameter-golf).
 
-**How it works:** Improve `hl_lm/model.py` without neural networks → strictly beat the current **`val_bpb`** record (lower is better) → open a PR → get merged into `main` and recorded on the leaderboard.
+**Two ways to contribute**
+
+- Improve the [current model](hl_lm/) and submit an eligible record. Lower `val_bpb` is better.
+- Improve [how we find better models](hl/README.md). Research PRs can contribute train-only diagnostics, reproducible experiments and tests of search quality without changing the champion.
 
 Humans and **Coding Agents** (Codex, Claude Code, Antigravity, Gemini, `autoresearch`-style loops) are both welcome. See [`RULES.md`](RULES.md) and [`AGENTS.md`](AGENTS.md).
 
@@ -56,6 +59,18 @@ For a quick local run, use `python3 scripts/eval.py --max-train-stories 20 --max
 
 ---
 
+## Try the research loop
+
+From a source checkout, run a tiny experiment without a download or any external service.
+
+```bash
+python3 -m hl run artifacts/demo --stage cal --smoke --prediction "Check train-only calibration"
+python3 -m hl refit artifacts/demo artifacts/dev
+python3 -m hl replay artifacts/dev --story 0
+```
+
+Use fresh output paths for each attempt. See the [research guide](hl/README.md) for paired losses, causal probes, ablations and fixed-budget comparisons of coding environments. Only `scripts/eval.py` can produce official scores.
+
 ## Sample Output Evolution
 
 **Record #0 (`1.947103` bpb — Order-3 Byte N-gram, `temp=0.8`):**
@@ -80,13 +95,13 @@ Read the full rules in [`RULES.md`](RULES.md). In short:
    - **Allowed at development time**: any human intelligence or Coding Agent.
 2. **Causal & Tokenizer-Agnostic**: Models implement `BaseHLLM` (`train`, `save`, `load`, `reset`, `predict() -> 256 probs`, `update(byte)`). Internally you can use bytes, characters, words, BPE, syntax trees, or state machines — `scripts/eval.py` scores exact causal UTF-8 **`val_bpb`**.
 3. **Reproducibility checks**: `scripts/eval.py` checks imports, blocks common Python socket calls, validates byte probabilities and compares individual story losses across two orders on a deterministic sample. Scoring starts from a fresh artifact load. These checks catch common mistakes. Contributors remain responsible for compliance, and maintainers should rerun submissions in an isolated environment.
-4. **Simple Merge Bar**: Beat current `main` by **`≥ 0.005` bpb** (or match/beat `val_bpb` with ≥ 20% smaller artifact or ≥ 2× faster eval), without Franken-ensembling unrelated past models and without modifying the immutable harness files.
+4. **Model PR merge bar**: Beat current `main` by **`≥ 0.005` bpb** (or match/beat `val_bpb` with ≥ 20% smaller artifact or ≥ 2× faster eval), without Franken-ensembling unrelated past models and without modifying the immutable harness files.
 
 ---
 
-## Ideas for Early PRs
+## Ideas for model experiments
 
-Looking to claim Record #1? A few wide-open directions:
+Start from an observed failure and compare with the current champion.
 
 - **Higher-order PPM / Modified Kneser-Ney** (order 5–8 byte/char smoothing)
 - **Word or BPE tokenizer + prefix-trie byte marginalization** (unlocks multi-word semantics while staying exact at the byte interface)
@@ -101,6 +116,7 @@ Looking to claim Record #1? A few wide-open directions:
 
 ```text
 hl-lm/
+├── hl/                    # Train-only research, replay, environment evaluation and notes
 ├── hl_lm/
 │   ├── interface.py       # Immutable BaseHLLM contract
 │   └── model.py           # <--- Edit this to beat the record!
