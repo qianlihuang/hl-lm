@@ -128,6 +128,21 @@ use only synthetic or permitted development material.
 ]
 ```
 
+You can also regroup questions after export. With two full story reports,
+keep the same story and ask about Jack, then Sam. This uses the questions
+already scored for `owner-025` and `owner-024` and needs no model or data.
+
+```sh
+python3 -m hl compare-probes base.json candidate.json --panel hl/memory/ask-jack.json --case ask-jack
+```
+
+On `compare-probes`, `--panel` uses the same JSON format as `probe-set`.
+Both reports must match on the original panel and observer. Each prefix
+must already have both choices together and the same expected completion.
+Choice order may change. Conflicting saved losses for repeated prompts fail
+the check. The result includes both panel digests. Regrouping the same
+losses helps diagnose a failure, but provides no independent test data.
+
 ### Paired Feedback (`hl/feedback.py`)
 
 `compare` enforces identical stage, `fit_sha256`, `eval_sha256`, `environment`, and aligned per-story IDs and byte lengths. It reports:

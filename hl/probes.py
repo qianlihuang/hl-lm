@@ -17,6 +17,14 @@ RUN = ("stage", "fit_sha256", "eval_sha256", "environment", "candidate_id")
 SHARED = ("stage", "fit_sha256", "eval_sha256", "environment", "observer_sha256", "panel_sha256")
 
 
+def questions(case):
+    """Identify an exact prompt and answer pair regardless of the order of the choices."""
+    choices, answer = case["choices"], case["answer"]
+    for key in CONTEXTS:
+        target = 1 - answer if key == "change" else answer
+        yield (case[key], frozenset(choices)), choices[target]
+
+
 def validate_panel(panel):
     require(isinstance(panel, list) and panel, "expected a nonempty panel")
     ids = set()
@@ -38,9 +46,7 @@ def validate_panel(panel):
         require(not x.startswith(y) and not y.startswith(x), f"{key}: overlapping continuations")
         answer = case["answer"]
         require(type(answer) is int and answer in (0, 1), f"{key}: invalid anchor answer")
-        for text, target in zip(texts, (answer, 1 - answer, answer)):
-            pair = (text, frozenset(choices))
-            expected = choices[target]
+        for pair, expected in questions(case):
             require(labels.setdefault(pair, expected) == expected, f"{key}: conflicting labels")
 
 
@@ -172,10 +178,35 @@ def load(path):
     return data
 
 
-def compare(base, candidate, case_id=None):
+def regroup(data, panel):
+    """Reuse exact cumulative losses when the same questions are paired differently."""
+    index = {}
+    require(isinstance(data["rows"], list), "expected case rows")
+    for case, paths in zip(data["panel"], data["rows"], strict=True):
+        totals(case, paths)  # Check all paths, including those the new panel omits.
+        for (pair, expected), row in zip(questions(case), paths, strict=True):
+            entry = expected, dict(zip(case["choices"], row, strict=True))
+            require(index.setdefault(pair, entry) == entry, "conflicting scores for repeated prompt")
+    rows = []
+    for case in panel:
+        paths = []
+        for pair, expected in questions(case):
+            require(pair in index, f"{case['id']}: prompt and choices not scored together")
+            label, saved = index[pair]
+            require(expected == label, f"{case['id']}: conflicting labels")
+            paths.append([saved[c] for c in case["choices"]])
+        rows.append(paths)
+    return {"meta": data["meta"], "panel": panel, "rows": rows}
+
+
+def compare(base, candidate, case_id=None, panel=None):
     a, b = load(base), load(candidate)
     for key in SHARED:
         require(a["meta"][key] == b["meta"][key], f"mismatched {key}")
+    if panel is not None:
+        panel = read(panel)
+        validate_panel(panel)
+        a, b = regroup(a, panel), regroup(b, panel)
     left, right = by_family(a), by_family(b)
     families = {}
     for name, group in left.items():
@@ -190,6 +221,9 @@ def compare(base, candidate, case_id=None):
         "panel_sha256": a["meta"]["panel_sha256"],
         "families": families,
     }
+    if panel is not None:
+        result["source_panel_sha256"] = a["meta"]["panel_sha256"]
+        result["panel_sha256"] = digest(panel)
     if case_id is not None:
         for c, x, y in zip(a["panel"], a["rows"], b["rows"], strict=True):
             if c["id"] == case_id:

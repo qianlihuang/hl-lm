@@ -40,6 +40,28 @@ def command(*args):
 
 
 class CLI(unittest.TestCase):
+    def test_regrouping_questions_offline_matches_a_fresh_export(self):
+        # Only the question changes. Reverse the choice order to exercise both columns.
+        pair = [c for c in probes.story_panel() if c["id"] in ("owner-024", "owner-025")]
+        question = runner.ROOT / "hl/memory/ask-jack.json"
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            run, panel, saved, fresh = (root / k for k in ("run", "panel", "saved", "fresh"))
+            runner.run(run, "dev", 7, True, "reuse owner questions")
+            panel.write_text(json.dumps(pair))
+            source = probes.export(run, saved, panel)
+            probes.export(run, fresh, question)
+            run.rename(root / "unavailable")
+            actual = command("compare-probes", saved, saved, "--panel", question, "--case", "ask-jack")
+            self.assertEqual(actual.pop("source_panel_sha256"), source["panel_sha256"])
+            expected = command("compare-probes", fresh, fresh, "--case", "ask-jack")
+            self.assertEqual(actual, expected)
+            paths = runner.read(saved)["rows"]
+            self.assertEqual(
+                actual["example"]["base_cumulative_bits"],
+                [paths[1][0][::-1], paths[0][0][::-1], paths[1][2][::-1]],
+            )
+
     def test_offline_guide_replays_a_specific_case(self):
         guide = (runner.ROOT / "hl/README.md").read_text(encoding="utf-8")
         commands = ("python3 -m hl probe-set artifacts/toy ", "python3 -m hl compare-probes artifacts/toy")
@@ -212,6 +234,38 @@ class Integrity(unittest.TestCase):
         self.folder, self.panel, self.report = root / "run", root / "panel", root / "out"
         self.panel.write_text(json.dumps([CASE]))
         runner.run(self.folder, "cal", 42, True, "check synthetic edits")
+
+    def test_regrouping_cannot_relabel_or_invent_a_prompt_or_choice(self):
+        probes.export(self.folder, self.report, self.panel)
+        for edit in (dict(answer=0), dict(anchor="Another question"), dict(choices=["box.", "hat."])):
+            with self.subTest(edit=edit):
+                self.panel.write_text(json.dumps([dict(CASE, **edit)]))
+                with self.assertRaises(ValueError):
+                    probes.compare(self.report, self.report, panel=self.panel)
+
+    def test_regrouping_rejects_conflicting_repeated_scores(self):
+        other = self.report.with_name("other")
+        reverse = dict(CASE, id="reverse", choices=["bag.", "box."], answer=0)
+        self.panel.write_text(json.dumps([CASE, reverse]))
+        probes.export(self.folder, self.report, self.panel)
+        self.panel.write_text(json.dumps([CASE]))
+        probes.compare(self.report, self.report, panel=self.panel)
+        changed = runner.read(self.report)
+        changed["rows"][1][0][1][-1] += 1
+        self.resign(other, changed)
+        with self.assertRaisesRegex(ValueError, "conflicting"):
+            probes.compare(self.report, other, panel=self.panel)
+
+    def test_regrouping_checks_rows_outside_the_requested_subset(self):
+        other = self.report.with_name("other")
+        self.panel.write_text(json.dumps([CASE, dict(CASE, id="more", anchor="In a bag. ")]))
+        probes.export(self.folder, self.report, self.panel)
+        damaged = runner.read(self.report)
+        damaged["rows"][1][0][0].pop()
+        self.resign(other, damaged)
+        self.panel.write_text(json.dumps([CASE]))
+        with self.assertRaisesRegex(ValueError, "length"):
+            probes.compare(self.report, other, panel=self.panel)
 
     def test_invalid_panel_leaves_no_report(self):
         for bad in [

@@ -78,6 +78,7 @@ def main():
     diff = commands.add_parser("compare-probes", help="compare two probe sets offline")
     diff.add_argument("base", type=Path)
     diff.add_argument("candidate", type=Path)
+    diff.add_argument("--panel", type=Path, help="regroup already scored prompts using a JSON panel")
     diff.add_argument("--case", help="show the prompts and exact losses for one case ID")
     args = parser.parse_args()
     try:
@@ -103,7 +104,7 @@ def main():
         elif args.action == "probe-set":
             result = probes.export(args.run, args.out, args.panel, args.case)
         elif args.action == "compare-probes":
-            result = probes.compare(args.base, args.candidate, args.case)
+            result = probes.compare(args.base, args.candidate, args.case, args.panel)
         elif args.action == "freeze":
             result = runner.freeze(args.run)
         else:

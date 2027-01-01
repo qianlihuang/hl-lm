@@ -25,6 +25,13 @@ reordering the introductions made it fail. Its correct-answer margins were
 contexts on any of the 128 handoffs. Single-color cases fell from 32/32 to
 24/32 on those two fits. All eight regressions used the red and blue pair.
 
+**Follow-up** Hold the introductions fixed and ask about Sam instead of
+Jack. Use [ask-jack.json](ask-jack.json) with `compare-probes --panel` on
+the full reports. The inner-trained Record 9 still favored purple for Sam
+by 0.0004 bits. It got both assignments right when the colors moved, yet
+failed to switch answers when only the question changed. These are the
+same observations regrouped after seeing the failure.
+
 **Retry** Inspect `mention-000` before changing entity memory. In its changed
 context, fit-trained Record 9 favored the initial byte of blue by 2.35 bits,
 trailed by 1.03 after the color and space, then trailed by 0.52 at the period.
@@ -32,7 +39,8 @@ Separate spelling and phrase preferences from ownership. Retest a proposed
 fix on new objects and wording, check the unchanged facts, then measure bpb
 on natural stories. These public templates alone cannot establish transfer.
 
-Checks `test_hl_probes.Contrast.test_find_the_apparent_success_that_fails_the_control`
+Checks `test_hl_probes.CLI.test_regrouping_questions_offline_matches_a_fresh_export`,
+`test_hl_probes.Contrast.test_find_the_apparent_success_that_fails_the_control`
 and `test_hl_probes.StoryPanel.test_families_are_balanced_and_preserve_the_right_fact`.
 
 ### Check support before tuning word scores
