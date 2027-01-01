@@ -52,12 +52,15 @@ python3 -m hl replay artifacts/cand_a_dev
 python3 -m hl replay artifacts/cand_a_dev --story 568
 
 # 7. Probe exact UTF-8 continuations and scalar model state after a causal prefix
-python3 -m hl probe artifacts/cand_a_dev "He met a girl named Lily" ". She" ". He" --state prev_word
+python3 -m hl probe artifacts/cand_a_dev "He met a girl named Lily" ". She" ". He" --state last_lower --state prefix
 
 # 8. Lock a dev run for independent review; confirmation is single-shot
 python3 -m hl freeze artifacts/cand_a_dev
 python3 -m hl confirm artifacts/cand_a_dev
 ```
+
+In Record 9, `last_lower` is the committed word `named` and `prefix` is the unfinished run `Lily`.
+Omit the state flags for other model layouts. Both continuations work through the public byte interface.
 
 ### Paired Feedback (`hl/feedback.py`)
 
@@ -67,6 +70,60 @@ python3 -m hl confirm artifacts/cand_a_dev
 - Story win/loss/tie counts and paired story-level bootstrap 95% interval (`story_ci95`, recomputing the byte denominator per draw)
 - Four post-hoc byte slices (`word_start`, `word_inside`, `gap_start`, `gap_inside`)
 - Top 5 improved (`best`) and regressed (`worst`) story indices for targeted `replay --story`
+
+### Compare the same decisions
+
+From a clean checkout, run this offline null control. It should report zero saved bits and all ties.
+
+<!-- smoke -->
+```bash
+python3 -m hl run artifacts/toy --stage dev --smoke --prediction "Self-comparison ties on every story"
+python3 -m hl trace artifacts/toy artifacts/toy.jsonl
+python3 -m hl contrast artifacts/toy.jsonl artifacts/toy.jsonl
+```
+<!-- smoke -->
+
+For two models, export each trusted run **in its own matching checkout** with
+the same observer (`hl/trace.py` digest), trace format and scorer. Use the same stage, splits, `--story N` if
+restricting to one story, and `--words` setting. Export checks the saved recipe
+and artifact and requires unmodified predictions to reproduce every selected
+story within 1e-7 bits. Keep local JSONL files under `artifacts/`. They contain
+story hashes, offsets, lengths, top predicted byte IDs and losses. Treat them
+as derived data. A checksum detects accidental changes, not forged evidence.
+`contrast` reads the JSONL files only. It never loads a model.
+
+Use `contrast BASE.jsonl CANDIDATE.jsonl`. Gains are base loss minus candidate
+loss. ASCII letter runs define words. A repeat has already occurred in this
+story ignoring ASCII case. `first_bits` and `rest_bits` are savings on the first
+and remaining bytes. Add both groups and `separator_bits` to get `saved_bits`.
+Use the example story and byte offset to locate both improvements and regressions.
+When available, `nearby_win` pairs the largest first-byte regression with the
+nearest improved word of the same repeat status in that story.
+Extreme examples and disagreements are diagnostics, not representative samples.
+
+The optional `--words` adapter observes the cached Record 8/9 distribution before
+byte mixing. An inactive channel differs from an active channel with no target.
+On common positive support the exact spelling probability is the probability
+of its group (new or repeated) times its conditional probability inside that group.
+`word_bits = group_bits + within_bits` compares log probabilities. Rank counts
+use one plus the number of strictly more probable spellings. Never add these
+word-channel measurements to byte savings or feed the target labels to prediction.
+
+Reproduce the [Record 9 case](memory/record9.json) with a full Record 9 dev run
+at seed 8122026. Each command loads a fresh artifact. These interventions
+disable inference paths only. An ablated trace is expected to differ from its run.
+
+```bash
+python3 -m hl trace artifacts/r9 artifacts/off.jsonl --words --disable both
+python3 -m hl trace artifacts/r9 artifacts/svd.jsonl --words --disable em
+python3 -m hl trace artifacts/r9 artifacts/em.jsonl --words --disable svd
+python3 -m hl trace artifacts/r9 artifacts/both.jsonl --words
+python3 -m hl contrast artifacts/off.jsonl artifacts/both.jsonl --singles artifacts/svd.jsonl artifacts/em.jsonl
+```
+
+`interaction_bits` is the joint saving minus both separate savings. A negative
+value means adding individual benefits overstates the combined result. For four
+independently refitted candidates the operator must verify which mechanisms changed.
 
 ---
 
@@ -92,6 +149,55 @@ Scoring rules enforced by `hl/eval.py`:
 - `noop`, `timeout`, `invalid`, `failed`, or over-budget runs fall back to the baseline (`gain = 0`). Valid submissions with negative gain remain negative.
 - Tasks are weighted equally (macro-averaged), with hierarchical bootstrap intervals (`tasks` then paired trials).
 - `score` binds `hidden.json` to the frozen ledger digest and verifies all derived budget flags so post-hoc cherry-picking or extra candidates fail validation.
+
+### What transfers to another task?
+
+`hl/eval.py` also runs as one standard-library file (`python3 hl/eval.py --help`).
+It accepts completed trial logs and scores from an independent judge. The task
+owner supplies data, training, model checks, diagnostics and the judge. Only
+HL-LM uses the byte protocol, word-channel adapter and record rules above.
+
+An existing plan uses `base_bpb` and lower is better. For a different scalar
+metric add, for example, `"metric":{"name":"MCC","direction":"max","target_gain":0.01}`
+to the plan **before** starting. Each hidden task then supplies `base_score`
+and a `submissions` map of frozen candidate IDs to raw scores. Signed scores
+are allowed. For `max` the gain is candidate minus base. For `min` it is base
+minus candidate. Report `dev_gain` in that same direction. Positive uplift
+always favors B. The example target of 0.01 is illustrative. It determines
+`rate_at_target`, never whether a submission counts. Use one metric and one
+comparable scale per plan. Do not average bpb and MCC in one study.
+
+### Evaluate tools and memory separately
+
+Start with paired fresh sessions under a single frozen plan. Hold the agent,
+brief, base, prior, judge, tasks, seeds and total budget fixed. Vary just the
+environment version. Predeclare the target and stopping rule. Keep results from
+other arms and hidden tasks outside the sessions. Log prior use of each split.
+Reusing a development panel does not create an independent replication.
+
+For multiple rounds, add `"rounds": 2` and `"memory": {"A":"reset","B":"keep"}`
+to the plan with **the same** `env` version on both arms. To isolate a tool
+change, vary `env` and keep both memory policies identical. In each ledger
+trial replace `used` with an ordered `steps` list. For example, starting from
+`"prior":"cold"` a keep arm can report
+
+```json
+[
+  {"memory_in":"cold","memory_out":"notes-1","evidence":"dev-1","decision":"ablate",
+   "used":{"wall_s":20,"core_s":60,"usd":0.2,"tokens":1500,"dev_calls":1}},
+  {"memory_in":"notes-1","memory_out":"notes-2","evidence":"dev-2","decision":"freeze",
+   "used":{"wall_s":15,"core_s":40,"usd":0.1,"tokens":1000,"dev_calls":1}}
+]
+```
+
+In a reset arm both inputs must be `cold`. Use immutable references to the
+memory snapshots and decision evidence. Include failures and their cost.
+Only the final candidate and its dev gain go on a submitted trial. A failed
+trajectory may end early. The freezer sums all rounds and the judge scores
+one result per trajectory. The independent unit is a paired search, never
+an individual story or round. See the [executable ledger examples](../tests/test_hl_eval.py).
+The operator is responsible for actual isolation, metering and one-time hidden
+evaluation. The offline scorer can check the submitted records only.
 
 ---
 

@@ -7,7 +7,7 @@ from hl import cases, runner
 
 
 class Cases(unittest.TestCase):
-    def test_record_8_mixid(self):
+    def test_pr_8_mixid(self):
         data = json.loads((runner.ROOT / "hl/memory/mixid.json").read_text())
         wrong = cases.winner(data["in_sample"])
         right = cases.winner(data["out_of_fold"])
@@ -40,7 +40,7 @@ class Cases(unittest.TestCase):
             self.assertLessEqual(runner.replay(folder, 0)["max_abs_bits"], 1e-7)
 
     def test_gap_can_mask_named_cue(self):
-        # A synthetic reproduction of the discarded R8 previous-run assumption.
+        # A synthetic reproduction of the discarded PR #8 previous-run assumption.
         class GapObserver:
             def reset(self):
                 self.text = b""
