@@ -4,21 +4,81 @@ Combines pilot-calibrated word, separator, and byte log-linear mixers with:
   - multi-band directed word associations (distances 4..10 and 11..40) + document cues,
   - centered low-rank Document SVD (LSA/PCA, R=64 int8) and K=16 EM topic mixture,
   - story-level paragraph/quote cadence & separator burstiness,
-  - within-story phrase copy, case-folded bigrams, causal pronoun binding, and OOV cache.
+  - within-story phrase copy, case-folded bigrams, causal pronoun binding, and OOV cache,
+  - causal entity status, discourse slot anchors, and longest-suffix copy mixtures,
+  - distributional neighbour continuations and output smoothing,
+  - repeat odds and probability calibration for non-name words.
+
+The pilot fits the feature weights on held-out training stories.
+Prediction combines a single set of count tables with fixed corrections.
+Only the current story changes the caches between calls to reset().
+The reference and license for the adaptations are in _continuations.py.
 """
 import lzma
 import pickle
 import re
 from array import array
+from bisect import bisect_right
 from collections import Counter, defaultdict
 from math import exp, log, log1p, sqrt
 from random import Random
 
-from ._learn import BYTE_DIM, GAP_DIM, WORD_DIM, collect_word, fit_logistic, prior_features
+from ._continuations import (
+    AN_DIM,
+    AN_LAM,
+    NB_K,
+    _fit_analogy,
+    _fit_copy_table,
+    _neighbors,
+    install_neighbours,
+)
+from ._discourse import (
+    AODDS_ROWS,
+    FEM_CUES,
+    FEM_PRO,
+    MASC_CUES,
+    MASC_PRO,
+    PLUR_CUES,
+    PLUR_PRO,
+    _class_slots,
+    _token_tables,
+    fit_discourse,
+    slot_classes_for_tokens,
+)
+from ._layout import (
+    BYTE_DIM,
+    COPY_START,
+    ENTITY_START,
+    GAP_DIM,
+    INDUCED_START,
+    NAME_CONTEXTS,
+    NAME_START,
+    NAME_STATUSES,
+    ODDS_START,
+    SLOT_START,
+    WORD_DIM,
+    Slot,
+)
+from ._learn import collect_word, fit_logistic, prior_features
 from ._runs import (
-    BOS, SPACE, UNK, byte_buffers, columns, cue_rows, filter_pool,
-    fit_doc_svd, fit_em_topics, index_rows, mix_bytes, next_run, run_mass,
-    start_pool, update_spectral,
+    BOS,
+    COPY_TABLE_DIM,
+    SPACE,
+    UNK,
+    byte_buffers,
+    columns,
+    copy_push,
+    cue_rows,
+    filter_pool,
+    fit_doc_svd,
+    fit_em_topics,
+    index_rows,
+    mix_bytes,
+    next_run,
+    run_mass,
+    solve_logistic,
+    start_pool,
+    update_spectral,
 )
 from ._tables import pack, pack_rows, unpack, unpack_rows
 from .interface import BaseHLLM
@@ -26,27 +86,51 @@ from .interface import BaseHLLM
 RUNS = re.compile(rb'[A-Za-z]+|[^A-Za-z]+')
 START = (BOS,) * 6
 SKIP_PARAMS = ((4, 0.15, 100), (4, 0.17, 100), (3, 0.075, 8), (3, 0.075, 8))
-FORMAT = b"HL-LM-mix-2\0"
+FORMAT = b"HL-LM-mix-3\0"
+BAND_S, BAND_LB, BAND_B = 6, 8, 16
+BAND_N = BAND_S * BAND_LB * BAND_B
+GATE_DIM = 27
+BYTE_SAMPLE = 1536
+BAND_SAMPLE = 2000
+MIXER_DIMS = (WORD_DIM, GAP_DIM, 2 * BYTE_DIM, COPY_TABLE_DIM, AN_DIM, GATE_DIM)
 
-# Closed-class lexical cues for causal pronoun gender/plural tracking (generalizes to unseen names).
-MASC_CUES = frozenset({
-    b"boy", b"man", b"dad", b"daddy", b"father", b"brother", b"prince", b"king",
-    b"uncle", b"grandpa", b"grandfather", b"son",
-    b"he", b"He", b"him", b"Him", b"his", b"His", b"himself",
-})
-FEM_CUES = frozenset({
-    b"girl", b"woman", b"mom", b"mommy", b"mother", b"sister", b"princess", b"queen",
-    b"aunt", b"grandma", b"grandmother", b"daughter", b"fairy",
-    b"she", b"She", b"her", b"Her", b"hers", b"herself",
-})
-PLUR_CUES = frozenset({
-    b"they", b"They", b"them", b"Them", b"their", b"Their", b"friends", b"both",
-    b"two", b"three", b"children", b"kids", b"parents", b"brothers", b"sisters",
-    b"animals", b"birds", b"toys",
-})
-MASC_PRO = frozenset({b"he", b"He", b"him", b"Him", b"his", b"His", b"himself"})
-FEM_PRO = frozenset({b"she", b"She", b"her", b"Her", b"hers", b"Hers", b"herself"})
-PLUR_PRO = frozenset({b"they", b"They", b"them", b"Them", b"their", b"Their", b"theirs", b"themselves"})
+
+def _fit_band_table(obs, exp):
+    """Estimate log calibration by probability, then repeat status, then burstiness."""
+    # Pseudo-counts for probability, status and burstiness, in that order.
+    prior, m1, m0 = 7.0, 20.0, 8.0
+    global_obs = [0.0] * BAND_B
+    global_exp = [0.0] * BAND_B
+    for idx in range(BAND_N):
+        b = idx % BAND_B
+        global_obs[b] += obs[idx]
+        global_exp[b] += exp[idx]
+    global_ratio = [(global_obs[b] + prior) / (global_exp[b] + prior)
+                    for b in range(BAND_B)]
+    out = bytearray(BAND_N)
+    for status in range(BAND_S):
+        sb_obs = [0.0] * BAND_B
+        sb_exp = [0.0] * BAND_B
+        for level in range(BAND_LB):
+            base = (status * BAND_LB + level) * BAND_B
+            for b in range(BAND_B):
+                sb_obs[b] += obs[base + b]
+                sb_exp[b] += exp[base + b]
+        sb_ratio = [(sb_obs[b] + m1 * global_ratio[b]) / (sb_exp[b] + m1)
+                    for b in range(BAND_B)]
+        for level in range(BAND_LB):
+            base = (status * BAND_LB + level) * BAND_B
+            for b in range(BAND_B):
+                ratio = (obs[base + b] + m0 * sb_ratio[b]) / (exp[base + b] + m0)
+                t = log(ratio) if ratio > 0 else 0.0
+                q = 32.0 * t
+                q = int(q + 0.5) if q >= 0 else -int(-q + 0.5)
+                if q > 127:
+                    q = 127
+                elif q < -127:
+                    q = -127
+                out[base + b] = q & 255
+    return bytes(out)
 
 
 def _classes(sequences, first, size):
@@ -316,6 +400,8 @@ def _fit_spectral(seqs, first, size, names):
 def _fit(stories):
     runs = [RUNS.findall(story) for story in stories]
     freq = Counter(w for s in runs for w in s)
+    # Quote parity belongs to the raw separator, even if its ID backs off to SPACE.
+    toggles = bytearray(w.count(b'"') % 2 for story in runs for w in story)
     vocab = [w for w, n in freq.most_common() if n >= 2]
     tokens = [None, b'', b' '] + [w for w in vocab if not w.isalpha() and w != b' ']
     first = len(tokens)
@@ -334,9 +420,13 @@ def _fit(stories):
         for i in names:
             alias[i], groups[i] = tag, label
 
+    slot_pack, name_pack, aodds_info, anchor_info = fit_discourse(
+        seqs, tokens, first, groups, names, toggles
+    )
+
     doc_rates, topics = _topics(seqs, first)
     counts, speech, documents = Counter(), Counter(), Counter()
-    quotes = {i for i, w in enumerate(tokens) if w and w.count(b'"') % 2}
+    quote_changes = iter(toggles)
     skips = [defaultdict(Counter) for _ in SKIP_PARAMS]
     for seq in seqs:
         h, quoted = START, False
@@ -345,7 +435,7 @@ def _fit(stories):
         for w in seq:
             if quoted:
                 speech[w] += 1
-            quoted ^= w in quotes
+            quoted ^= bool(next(quote_changes))
             if w >= first:
                 skips[0][h[-2]][w] += 1
                 skips[1][h[-3]][w] += 1
@@ -386,6 +476,7 @@ def _fit(stories):
     bands = [_associations(seqs, alias, first, raw, near, far) for near, far in ((4, 10), (11, 40))]
     gap_aux = _fit_gap_aux(seqs, tokens, first)
     spectral = _fit_spectral(seqs, first, len(tokens), names)
+    nbr = _neighbors(seqs, alias, first, len(tokens), NB_K)
 
     chars = defaultdict(dict)
     for s in stories:
@@ -400,29 +491,95 @@ def _fit(stories):
     byte_table = {h: dict(sorted(row.items())) for h, row in sorted(chars.items())
                   if len(h) <= 5 or sum(row.values()) > 1}
     tables = [topics, *bands, *skips]
-    return tokens, groups, alias, names, register, burst, doc_rates, gap_aux, spectral, tables, models, byte_table
+    return (tokens, groups, alias, names, register, burst, doc_rates, gap_aux, spectral,
+            slot_pack, name_pack, nbr, aodds_info, anchor_info, tables, models, byte_table)
 
 
 class HLLM(BaseHLLM):
     """Calibrate word, separator, and byte distributions from held-out training prefixes."""
 
     def train(self, stories):
+        """Fit mixers on pilot holdouts. Rebuild the count tables on every training story."""
         order = list(stories)
         Random(71231).shuffle(order)
         split = len(order) * 4 // 5
         run_end = split + min(1400, len(order) // 10)
-        byte_end = run_end + min(768, len(order) // 10)
+        byte_end = run_end + min(BYTE_SAMPLE, len(order) // 10)
         mixers = None
         if run_end > split and len(order) >= 64:
             pilot = HLLM()
             pilot._install(_fit(order[:split]))
             pilot.rng = Random(42)
             word, gap = pilot._fit_runs(order[split:run_end])
-            pilot._install(pilot.state, (word, gap, pilot.byte_mixer))
-            byte_mixer = pilot._fit_bytes(order[run_end:byte_end])
-            mixers = pilot.word_mixer, pilot.gap_mixer, byte_mixer
+            pilot._install(pilot.state, (word, gap, pilot.byte_mixer, pilot.copy_table,
+                                         pilot.analogy_w, pilot.gate, pilot.band_payload))
+            byte_mixer, copy_table, events = pilot._fit_bytes(order[run_end:byte_end])
+            analogy = _fit_analogy(events)
+            mixers = pilot.word_mixer, pilot.gap_mixer, byte_mixer, copy_table, analogy
+            # The gate sees the word mixer without copy or analogy. Fit the
+            # probability table on later stories, with all corrections active.
+            gate_end = min(run_end + 768, len(order))
+            gate = pilot._calibrate_words(order[run_end:gate_end], band=False)
+            band_start = max(gate_end, byte_end)
+            band = bytes(BAND_N)
+            if band_start < len(order):
+                pilot._install(pilot.state, (*mixers, gate, band))
+                band = pilot._calibrate_words(order[band_start:band_start + BAND_SAMPLE], band=True)
+            mixers = (*mixers, gate, band)
             del pilot
         self._install(_fit(stories), mixers)
+
+    def _calibrate_words(self, stories, band):
+        """Calibrate complete words held out of the pilot counts and word mixer.
+
+        Score at the previous run boundary before matching the supervised
+        word to a bin. Unknown words and pooled name spellings are excluded
+        from both numerator and denominator.
+        """
+        self.learning_gate = not band
+        self.learning_band = band
+        rows = []
+        offsets = array('d')
+        observed = array('d', [0.0]) * BAND_N
+        for story in stories:
+            self.reset()
+            for run in RUNS.findall(story):
+                target = self.ids.get(run, UNK)
+                if target >= self.first_word and target not in self.names:
+                    self.gate_row = None
+                    *_, prev, history, quote = self._next_run()
+                    j = target - self.first_word
+                    if band:
+                        observed[self.band_indices[j]] += 1
+                    elif self.gate_row is not None:
+                        features, logit = self.gate_row
+                        sign = 1.0 if self.seen_fold[j] else -1.0
+                        rows.append([sign * x for x in features])
+                        offsets.append(sign * logit)
+                else:
+                    prev, history, quote = self._boundary()
+                self._commit(prev, history, quote)
+                self.prefix = run
+                self.following = None
+        self.learning_gate = self.learning_band = False
+        if band:
+            return _fit_band_table(observed, self.band_expected)
+        if not rows:
+            return array('d', [0.0]) * GATE_DIM
+        return solve_logistic(rows, GATE_DIM, 100.0, offsets)
+
+    def _install_calibration(self, gate, band, tokens, first):
+        self.gate = gate
+        self.has_gate = any(gate)
+        self.has_band = any(band)
+        self.learning_gate = self.learning_band = False
+        self.band_weights = array('d', (exp((v if v < 128 else v - 256) / 32.) for v in band))
+        self.band_expected = array('d', [0.0]) * BAND_N
+        self.band_indices = array('i', [0]) * (len(tokens) - first)
+        self.is_name = bytearray(w in self.names for w in range(first, len(tokens)))
+        bursts = sorted(b for j, b in enumerate(self.burst[first:]) if not self.is_name[j])
+        cuts = [bursts[len(bursts) * k // BAND_LB] for k in range(1, BAND_LB)] if bursts else []
+        self.burst_bin = bytearray(bisect_right(cuts, v) for v in self.burst[first:])
 
     def _fit_runs(self, stories):
         """Sample negatives for each known run before committing the run."""
@@ -443,21 +600,65 @@ class HLLM(BaseHLLM):
         return fit_logistic(words, WORD_DIM, ridge=80.0), fit_logistic(gaps, GAP_DIM, ridge=60.0)
 
     def _fit_bytes(self, stories):
-        """Use the fitted word and gap mixers to calibrate byte mixing on a disjoint slice."""
-        self.contrasts = []
+        """Calibrate byte mixing, copy mixture, and analogy events on a disjoint slice."""
+        self.byte_rows = ([], [])
+        self.copy_fit = []
+        self.an_events = []
+        first_word = self.models[0][0]
         for story in stories:
             self.reset()
-            for byte in story:
-                self._predict(byte)
-                self.update(byte)
-        return fit_logistic(self.contrasts, BYTE_DIM, ridge=60.0)
+            for match in RUNS.finditer(story):
+                token = match[0]
+                word = token.isalpha()
+                target = self.alias[self.ids.get(token, UNK)] if word else -1
+                for i, byte in enumerate(token):
+                    if word and i == 0:
+                        self.an_target = target if target >= first_word else -1
+                    self._predict(byte)
+                    self.update(byte)
+                    if word and i == 0:
+                        self.an_target = -1
+        events = self.an_events
+        self.an_events = None
+        self.an_target = -1
+        gap_rows, word_rows = self.byte_rows
+        byte_mixer = (fit_logistic(gap_rows, BYTE_DIM, ridge=60.0)
+                      + fit_logistic(word_rows, BYTE_DIM, ridge=60.0))
+        self.byte_rows = None
+        copy_table = _fit_copy_table(self.copy_fit)
+        self.copy_fit = None
+        return byte_mixer, copy_table, events
+
+    def _record_copy(self, token):
+        """Store one calibration observation for the copy mixture at a completed word."""
+        pending = self.copy_pending
+        if pending is None or self.copy_fit is None:
+            return
+        bucket, cands, weights, factor, recent, total, first = pending
+        mass = 0.0
+        tid = self.ids.get(token)
+        if tid is not None and tid >= first:
+            mass += weights[tid - first] * factor[self.groups[tid]]
+        for tok, v in recent:
+            if tok == token:
+                mass += v
+        p = mass / total if total > 0 else 0.0
+        q0 = q1 = 0.0
+        for slot, share, raw in cands:
+            if raw == token:
+                if slot == 0:
+                    q0 += share
+                else:
+                    q1 += share
+        self.copy_fit.append((bucket, p, q0, q1))
 
     def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
         *meta, tables, models, chars = self.state
         rows = [pack_rows(t) for t in tables]
         packed = [(first, pack(lex), pack(cls), *rest) for first, lex, cls, *rest in models]
-        mixers = self.word_mixer, self.gap_mixer, self.byte_mixer
+        mixers = (self.word_mixer, self.gap_mixer, self.byte_mixer,
+                  self.copy_table, self.analogy_w, self.gate, self.band_payload)
         payload = pickle.dumps((mixers, *meta, rows, packed, pack(chars)), protocol=5)
         path.write_bytes(FORMAT + lzma.compress(payload, preset=6))
 
@@ -477,23 +678,42 @@ class HLLM(BaseHLLM):
     def _install(self, state, mixers=None):
         """Build identical in-memory indexes after training and after loading."""
         if mixers is None:
-            mixers = [array('d', [0.0]) * n for n in (WORD_DIM, GAP_DIM, BYTE_DIM)]
-        if tuple(map(len, mixers)) != (WORD_DIM, GAP_DIM, BYTE_DIM):
+            mixers = [array('d', [0.0]) * n for n in MIXER_DIMS] + [bytes(BAND_N)]
+        if tuple(map(len, mixers)) != (*MIXER_DIMS, BAND_N):
             raise ValueError("Incompatible mixer sizes. Retrain the model.")
-        self.word_mixer, self.gap_mixer, self.byte_mixer = mixers
-        # Block layout matching _learn.collect_word and _runs:
-        #   0..31: _context (32), 32..43: prior/decay (12), 44..49: class (6),
-        #  50..64: lex (15), 65..88: repeat/discourse (24), 89..95: skip (7),
-        #  96..100: name (5), 101..110: spectral SVD + EM (10).
+        (self.word_mixer, self.gap_mixer, self.byte_mixer,
+         self.copy_table, self.analogy_w, gate, band) = mixers
+        self.band_payload = band
+        # The current, unfinished run determines which byte mixer is available.
+        self.byte_coefs = (self.byte_mixer[:BYTE_DIM], self.byte_mixer[BYTE_DIM:])
+        self.copy_active = any(v != 0.0 for v in self.copy_table)
+        self.copy_fit = None
+        self.copy_pending = None
+        lam = self.analogy_w
+        self.an_j_on = (
+            any(lam[a] > 0.0 for a in range(12)),
+            any(lam[a] > 0.0 for a in range(12, AN_LAM)),
+        )
+        self.an_graft_on = self.an_j_on[0] or self.an_j_on[1]
+        self.an_smooth_on = any(lam[a] > 0.0 for a in range(AN_LAM, AN_DIM))
         self.class_mix = self.word_mixer[44:50]
         self.lex_mix = self.word_mixer[50:65]
         self.repeat_mix = self.word_mixer[65:89]
         self.skip_mix = self.word_mixer[89:96]
         self.name_mix = self.word_mixer[96:101]
         self.spectral_mix = self.word_mixer[101:111]
+        self.slot_mix = self.word_mixer[SLOT_START:ENTITY_START]
+        self.entity_mix = self.word_mixer[ENTITY_START:NAME_START]
+        self.name_slot_mix = self.word_mixer[NAME_START:COPY_START]
+        self.copy_mix = self.word_mixer[COPY_START:ODDS_START]
+        self.slot_active = bool(any(self.slot_mix))
+        self.entity_active = bool(any(self.entity_mix))
+        self.name_slot_active = bool(any(self.name_slot_mix))
+        self.odds_mix = self.word_mixer[ODDS_START:INDUCED_START]
+        self.anchor_mix = self.word_mixer[INDUCED_START:WORD_DIM]
         self.state = state
         (tokens, self.groups, self.alias, names, self.register, self.burst,
-         doc_rates, gap_aux, spectral, tables, models, self.chars) = state
+         doc_rates, gap_aux, spectral, slot_pack, name_pack, nbr, aodds_info, anchor_info, tables, models, self.chars) = state
         topics, near, far, *skips = tables
         self.ids = {w: i for i, w in enumerate(tokens)}
         total = sum(names.values())
@@ -517,6 +737,29 @@ class HLLM(BaseHLLM):
                            if w else UNK for w in tokens]
         first_word = models[0][0]
         self.first_word = first_word
+        self.name_list = [(w - first_word, p) for w, p in self.names.items()]
+        self.name_id_by_bytes = {tokens[w]: w for w in self.names}
+
+        # Decode slot anchor class log-odds tables and name-status parameters.
+        slot_classes, anchor_rows, slot_bytes = slot_pack
+        self.slot_classes = slot_classes
+        lifts = array('d')
+        offsets = array('i')
+        off = 0
+        for nv in anchor_rows:
+            offsets.append(off)
+            for i in range(nv * slot_classes):
+                bv = slot_bytes[off + i]
+                if bv >= 128:
+                    bv -= 256
+                lifts.append(bv * 0.025)
+            off += nv * slot_classes
+        self.slot_offsets = offsets
+        self.slot_lift_flat = lifts
+        theta_flat, delta = name_pack
+        self.name_theta = [tuple(theta_flat[c * NAME_STATUSES:(c + 1) * NAME_STATUSES])
+                           for c in range(NAME_CONTEXTS)]
+        self.name_delta = list(delta)
         self.lower_to_ids = defaultdict(list)
         self.id_to_lower = [b''] * len(tokens)
         for i in range(first_word, len(tokens)):
@@ -524,6 +767,21 @@ class HLLM(BaseHLLM):
             self.id_to_lower[i] = lw
             self.lower_to_ids[lw].append(i)
         self.lower_to_ids = dict(self.lower_to_ids)
+        self._install_calibration(gate, self.band_payload, tokens, first_word)
+
+        install_neighbours(self, tokens, first_word, nbr)
+        if aodds_info is not None:
+            c0, c1, raw = aodds_info
+            self.aodds_cuts = (c0, c1)
+            arr = array('b')
+            arr.frombytes(raw)
+            self.aodds_log = array('d', (q / 20.0 for q in arr))
+            self.aodds_V = len(self.aodds_log) // AODDS_ROWS
+        else:
+            self.aodds_cuts = ((0, 0), (0, 0))
+            self.aodds_log = array('d')
+            self.aodds_V = 0
+        self._install_anchor_tables(anchor_info, tokens, first_word)
 
         self.masc_cue = {self.ids[w] for w in MASC_CUES if w in self.ids}
         self.fem_cue = {self.ids[w] for w in FEM_CUES if w in self.ids}
@@ -648,6 +906,38 @@ class HLLM(BaseHLLM):
             self.skips.append(factors)
         self.reset()
 
+    def _install_anchor_tables(self, anchor_info, tokens, first_word):
+        """Build compact class-slot maps, per-token cue arrays and decoded anchor lifts."""
+        slots, mapping, K = _class_slots(self.groups, first_word, len(self.groups))
+        self.K = K
+        self.induced_classes = array('i', slots)
+        self.class_slot = mapping
+        if anchor_info is not None:
+            nvals, tables = anchor_info
+            self.anchor_nvals = tuple(nvals)
+            offs = array('i')
+            flat = array('d')
+            row = 0
+            for nv, tbl in zip(nvals, tables):
+                offs.append(row)
+                arr = array('b')
+                arr.frombytes(tbl)
+                flat.extend(q / 20.0 for q in arr)
+                row += nv
+            self.anchor_offsets = offs
+            self.anchor_lifts = flat
+        else:
+            self.anchor_nvals = ()
+            self.anchor_offsets = array('i')
+            self.anchor_lifts = array('d')
+        sym, pron, gender, say = _token_tables(tokens)
+        self.token_cls = slot_classes_for_tokens(sym, first_word, self.groups, self.slot_classes)
+        self.a_pron_tok = pron
+        self.a_gender_tok = gender
+        self.a_say_tok = say
+        self.a_slots_tok = array('h', (mapping[self.groups[w]] if w >= first_word else K
+                                       for w in range(len(tokens))))
+
     def reset(self):
         """Every story starts with an empty cache and the same prior over channels."""
         self.history = START
@@ -662,6 +952,9 @@ class HLLM(BaseHLLM):
         self.masc_ev = self.fem_ev = self.plur_ev = 0.0
         self.oov_mentions = {}
         self.seen = array('i', [-1]) * len(self.groups)
+        self.seen_fold = bytearray(len(self.tok_alias))
+        self.word_status = bytearray(len(self.tok_alias))
+        self.rep_rate = self.last_rep = 0.0
         self.mentions = {}
         self.topic = array('d', [0.0]) * len(self.groups)
         self.peaks = array('d', [0.0]) * len(self.groups)
@@ -688,6 +981,165 @@ class HLLM(BaseHLLM):
         self.escape = 0.2
         self.byte_buffers = byte_buffers()
         self.advantage = self.confidence = 0.0
+        self.a_para_pos = 0
+        self.a_comma_pos = -1
+        self.a_say_pos = -1
+        self.a_quote_pos = -1
+        self.a_last_eos_kind = 0
+        self.a_pron = 0
+        self.a_lead = 0
+        self.a_sent_first = self.K
+        self.a_para_first = self.K
+        self.a_after_comma = self.K
+        self.a_before_comma = self.K
+        self.a_after_say = self.K
+        self.a_before_say = self.K
+        self.a_prev_cls = self.K
+        self.a_after_qopen = self.K
+        self.a_after_qclose = self.K
+        self.a_before_eos = self.K
+        self.a_qpend = 0
+        self.a_comma_pending = False
+        self.a_say_pending = False
+        self.a_para_quotes = 0
+        # Entity status and discourse slot anchors (causal per-story state).
+        self.name_recent = []
+        self.hero = b''
+        self.s_hist1 = 0
+        self.s_cur = self.s_prev_opener = self.s_second = self.s_last_prev = 0
+        self.s_after_comma = 0
+        self.s_first_quote = 0
+        self.s_para = 0
+        self.s_awaiting = True
+        self.s_comma_pending = self.s_quote_pending = self.s_second_pending = False
+        self.s_para_pending = True
+        self.s_age = self.s_sent_in_para = self.s_para_index = 0
+        self.s_quote_was = False
+        self.s_followed = {}
+        self.s_eos = 0
+        self.s_word_sent = {}
+
+        self.copy_hist = []
+        self.copy_prev = []
+        self.copy_last = []
+        self.copy_index = {}
+        self.copy_raw = []
+        self.copy_sep = []
+        self.copy_last_sep = b''
+        self.copy_ctx = None
+        self.copy_feat = {}
+        self.copy_pending = None
+        self.an_target = -1
+
+    def _slot_push(self, tid, word, quote_after):
+        """Advance discourse slot state after committing one token (SPACE excluded)."""
+        hist1 = self.s_hist1
+        if hist1:
+            self.s_followed[hist1] = tid
+        if quote_after and not self.s_quote_was:
+            self.s_quote_pending = True
+        elif self.s_quote_pending and word:
+            self.s_first_quote = tid
+            self.s_quote_pending = False
+        self.s_quote_was = quote_after
+        if self.s_comma_pending:
+            self.s_after_comma = tid
+            self.s_comma_pending = False
+        end = com = nl = False
+        if not word and tid < self.first_word:
+            sym = self.symbols[tid]
+            if sym is not None:
+                end, com, nl = sym[0], sym[1], sym[2]
+        if com:
+            self.s_comma_pending = True
+        if self.s_second_pending and word:
+            self.s_second = tid
+            self.s_second_pending = False
+        if self.s_awaiting and word:
+            self.s_prev_opener = self.s_cur
+            self.s_cur = tid
+            self.s_awaiting = False
+            self.s_age = 0
+            self.s_second = 0
+            self.s_second_pending = True
+            self.s_after_comma = 0
+            if self.s_sent_in_para < 3:
+                self.s_sent_in_para += 1
+            if self.s_para_pending:
+                self.s_para = tid
+                self.s_para_pending = False
+        else:
+            self.s_age += 1
+        if end:
+            self.s_awaiting = True
+            self.s_last_prev = hist1
+            self.s_eos += 1
+        if nl:
+            self.s_para_pending = True
+            self.s_sent_in_para = 0
+            if self.s_para_index < 3:
+                self.s_para_index += 1
+        self.s_hist1 = tid
+
+    def _slot_query(self, prev, speech):
+        """Effective slot features for the next word (pending non-space gap overlaid)."""
+        pending = prev if SPACE < prev < self.first_word else 0
+        hist1 = self.s_hist1
+        awaiting = self.s_awaiting
+        age = self.s_age
+        cur = self.s_cur
+        prev_op = self.s_prev_opener
+        second = self.s_second
+        last_prev = self.s_last_prev
+        after_comma = self.s_after_comma
+        first_quote = self.s_first_quote
+        para = self.s_para
+        sent_in_para = self.s_sent_in_para
+        para_index = self.s_para_index
+        comma_pending = self.s_comma_pending
+        eos = self.s_eos
+        quote = int(speech)
+        if pending:
+            # The pending gap has not yet gone through _slot_push.
+            end, _, nl = self.symbols[pending][:3]
+            if comma_pending:
+                after_comma = pending
+            age += 1
+            if end:
+                awaiting = True
+                last_prev = hist1
+                eos += 1
+            if nl:
+                sent_in_para = 0
+                if para_index < 3:
+                    para_index += 1
+        age_raw = 0 if awaiting else age
+        if pending:
+            foll = pending if hist1 == pending else self.s_followed.get(pending, 0)
+        else:
+            foll = self.s_followed.get(hist1, 0)
+        tc = self.token_cls
+        none_c = self.slot_classes + 4
+        aq = (2 if awaiting else 0) + quote
+        age_b = age_raw // 2
+        if age_b > 5:
+            age_b = 5
+        cur_c = tc[cur] if cur else none_c
+        prev_c = tc[prev_op] if prev_op else none_c
+        second_c = tc[second] if second else none_c
+        last_c = tc[last_prev] if last_prev else none_c
+        after_c = tc[after_comma] if after_comma else none_c
+        fq_c = tc[first_quote] if first_quote else none_c
+        para_c = tc[para] if para else none_c
+        follow_c = tc[foll] if foll else none_c
+        sp = sent_in_para if sent_in_para < 3 else 3
+        pi = para_index if para_index < 3 else 3
+        sent_para = (sp * 4 + pi) * 2 + (1 if awaiting else 0)
+        n_recent = len(self.name_recent)
+        n_names = n_recent if n_recent < 4 else 4
+        return Slot(aq, age_b, cur_c, prev_c, second_c, last_c, after_c, fq_c, para_c, follow_c,
+                    sent_para, n_names, age_raw, int(awaiting), quote, sent_in_para,
+                    n_recent, foll, eos)
 
     def _boundary(self):
         gap = self.prefix.isalpha()
@@ -744,8 +1196,15 @@ class HLLM(BaseHLLM):
 
     def _commit(self, w, h, q):
         if self.prefix.isalpha():
-            if w and self.seen[w] < 0:
-                for t, v in self.topics[w]:
+            if self.copy_fit is not None and self.copy_pending is not None:
+                self._record_copy(self.prefix)
+            self.copy_pending = None
+            copy_push(self, self.prefix)
+            # Lexical backoff can pool unknown names. Discourse uses literal IDs.
+            literal = self.ids.get(self.prefix, UNK)
+            # Topic rows are specific to spellings, even when names share a prior.
+            if literal and self.seen[literal] < 0:
+                for t, v in self.topics[literal]:
                     self.topic[t] += v
                     self.peaks[t] = max(self.peaks[t], v)
             if w in self.names:
@@ -781,20 +1240,60 @@ class HLLM(BaseHLLM):
                 lb[lw] = lb.get(lw, 0) + 1
             self.last_lower = lw
 
-            if w in self.masc_cue:
+            if literal in self.masc_cue:
                 self.masc_ev = 0.92 * self.masc_ev + (1.5 if w in self.masc_pro else 1.0)
                 self.fem_ev *= 0.92
-            elif w in self.fem_cue:
+            elif literal in self.fem_cue:
                 self.fem_ev = 0.92 * self.fem_ev + (1.5 if w in self.fem_pro else 1.0)
                 self.masc_ev *= 0.92
-            if w in self.plur_cue:
+            if literal in self.plur_cue:
                 self.plur_ev = 0.95 * self.plur_ev + 1.0
 
             if self.quoted:
                 self.words_in_quote += 1
-            self.seen[w] = self.position
+            self.last_rep = float(literal >= self.first_word and self.seen[literal] >= 0)
+            self.rep_rate = 0.92 * self.rep_rate + 0.08 * self.last_rep
+            if literal >= self.first_word and self.seen[literal] < 0:
+                for v in self.lower_to_ids[self.id_to_lower[literal]]:
+                    self.seen_fold[v - self.first_word] = 1
+            self.seen[literal] = self.position
             self.position += 1
+            slot = self.a_slots_tok[literal]
+            old_prev = self.a_prev_cls
+            if self.a_qpend:
+                if self.a_qpend == 1:
+                    self.a_after_qopen = slot
+                else:
+                    self.a_after_qclose = slot
+                self.a_qpend = 0
+            if self.a_sent_first == self.K:
+                self.a_sent_first = slot
+            if self.a_para_first == self.K:
+                self.a_para_first = slot
+            if self.a_comma_pending:
+                self.a_after_comma = slot
+                self.a_comma_pending = False
+            if self.a_say_pending:
+                self.a_after_say = slot
+                self.a_say_pending = False
+            if not self.quoted:
+                code = self.a_pron_tok[literal]
+                if code:
+                    self.a_pron = code
+                g = self.a_gender_tok[literal]
+                if g == 1:
+                    if self.a_lead < 4:
+                        self.a_lead += 1
+                elif g == 2:
+                    if self.a_lead > -4:
+                        self.a_lead -= 1
+            if self.a_say_tok[literal]:
+                self.a_before_say = old_prev
+                self.a_say_pending = True
+                self.a_say_pos = self.position
+            self.a_prev_cls = slot
         elif w >= SPACE:
+            self.copy_last_sep = self.prefix
             symbols = self.symbols[w]
             self.delimiters[w] += 1
             row = self.separators[self.history[-1]]
@@ -822,6 +1321,52 @@ class HLLM(BaseHLLM):
                     self.sents_since_nl = 0
                 if symbols[0] or symbols[1]:
                     self.pause = self.position
+                if symbols[3]:
+                    self.a_quote_pos = self.position
+                    if self.a_para_quotes < 3:
+                        self.a_para_quotes += 1
+                    if q != self.quoted:
+                        if q:
+                            self.a_after_qopen = self.K
+                            self.a_qpend = 1
+                        else:
+                            self.a_after_qclose = self.K
+                            self.a_qpend = 2
+                if symbols[0]:
+                    self.a_before_eos = self.a_prev_cls
+                    if symbols[5]:
+                        self.a_last_eos_kind = 2
+                    elif symbols[4]:
+                        self.a_last_eos_kind = 3
+                    else:
+                        self.a_last_eos_kind = 1
+                    self.a_sent_first = self.K
+                if symbols[1]:
+                    self.a_comma_pos = self.position
+                    self.a_before_comma = self.a_prev_cls
+                    self.a_comma_pending = True
+                if symbols[2]:
+                    self.a_para_pos = self.position
+                    self.a_para_first = self.K
+                    self.a_para_quotes = 0
         if w != SPACE:
             self.past = self.past[1:] + (self.alias[w],)
         self.history, self.quoted = h, q
+        if self.prefix.isalpha():
+            if literal in self.names:
+                key = self.prefix
+                rec = self.name_recent
+                if key in rec:
+                    rec.remove(key)
+                rec.insert(0, key)
+                if len(rec) > 12:
+                    rec.pop()
+                if not self.hero:
+                    self.hero = key
+            if literal >= self.first_word:
+                self.s_word_sent[literal] = self.s_eos
+            self._slot_push(literal, True, q)
+        elif w > SPACE:
+            self._slot_push(w, False, q)
+        else:
+            self.s_quote_was = q

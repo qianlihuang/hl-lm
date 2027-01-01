@@ -6,9 +6,9 @@ from q cancels the base probabilities in the conditional odds of which one
 is real. Equal pairs have zero gradient and are skipped.
 """
 from array import array
-from math import exp, log, log1p, sqrt
+from math import log, log1p
 
-WORD_DIM, GAP_DIM, BYTE_DIM = 111, 60, 64
+from ._layout import COPY_FEATURE_DIM, ENTITY_DIM, N_ANCHORS, NAME_DIM
 
 
 def fit_logistic(contrasts, n, ridge=60.0):
@@ -32,8 +32,32 @@ def prior_features(rate, uni, burst, reg, title, variant):
             reg * reg, title, title * reg, variant)
 
 
+def odds_features(model, w, speech, sentb):
+    """Four contextual token-odds features for candidate word w."""
+    if not model.aodds_V or w == model.tag:
+        return 0.0, 0.0, 0.0, 0.0
+    j = w - model.models[0][0]
+    ri = 1 if model.seen[w] >= 0 else 0
+    rep = 1.0 if ri else 0.0
+    si = 1 if speech else 0
+    s = 1.0 if si else 0.0
+    c0, c1 = model.aodds_cuts[si]
+    pos = model.position
+    bin_ = 0 if pos < c0 else (2 if pos > c1 else 1)
+    r = ((ri * 3 + bin_) * 2 + si) * 3 + sentb
+    ao = model.aodds_log[r * model.aodds_V + j]
+    return ao, ao * rep, ao * s, ao * rep * s
+
+
+def anchor_features(model, w, avals):
+    """Class log-lift at the current value of each anchor."""
+    slot = model.class_slot[model.groups[w]]
+    return [model.anchor_lifts[(off + value) * model.K + slot]
+            for off, value in zip(model.anchor_offsets, avals)]
+
+
 def collect_word(model, pair, history, speech, position, lift, pooled, strength, share, orders,
-                 hints, layout, matched, spectral_pair):
+                 hints, layout, matched, spectral_pair, slot, avals, sentb):
     """Extend sampled context rows in the exact order used by HLLM._install and _runs.
 
     Only the temporary pilot materializes these rows during training.
@@ -109,4 +133,55 @@ def collect_word(model, pair, history, speech, position, lift, pooled, strength,
         dg, dl, v0, em_l = spectral_pair[idx_sel]
         row.extend((dg, dg * rep, dg * hit, dg * position,
                     dl, dl * rep, v0, v0 * rep, em_l, em_l * rep))
+        # 111..122: slot anchor class log-odds tables for this candidate's class.
+        cls_idx = model.groups[w] - first
+        nc = model.slot_classes
+        lifts = model.slot_lift_flat
+        offs = model.slot_offsets
+        row.extend(lifts[offs[a] + slot[a] * nc + cls_idx] for a in range(N_ANCHORS))
+        # 123..135: entity / repeat status interactions with the discourse slot.
+        rep_n = model.count.get(w, 0)
+        if rep_n > 0:
+            once = 1.0 if rep_n == 1 else 0.0
+            multi = 1.0 if rep_n >= 2 else 0.0
+            sent_w = model.s_word_sent.get(w, -9)
+            next_sent = slot.sentence
+            recent_sent = 1.0 if sent_w >= next_sent - 1 else 0.0
+            same_sent = 1.0 if sent_w == next_sent else 0.0
+            await_v = float(slot.awaiting)
+            quoted_v = float(slot.quoted)
+            age_raw = slot.age
+            age_slot = (8 if age_raw > 8 else age_raw) / 8.0
+            eff_followed = slot.follower
+            followed_hit = 1.0 if w == eff_followed else 0.0
+            followed_cls_hit = 1.0 if eff_followed and slot.follower_class == cls_idx else 0.0
+            row.extend((once, multi, recent_sent, same_sent,
+                        once * await_v, multi * await_v,
+                        recent_sent * await_v,
+                        once * quoted_v, multi * quoted_v, recent_sent * quoted_v,
+                        age_slot, followed_hit, followed_cls_hit))
+        else:
+            row.extend((0.0,) * ENTITY_DIM)
+        # 136..140: name-mass discourse interactions (tag candidate only).
+        if model.tag >= first and w == model.tag:
+            await_v = float(slot.awaiting)
+            quoted_v = float(slot.quoted)
+            age_raw = slot.age
+            n_rec = slot.recent_count
+            sip = slot.sentences_in_paragraph
+            row.extend((await_v, await_v * quoted_v,
+                        (10 if age_raw > 10 else age_raw) / 10.0,
+                        (4 if n_rec > 4 else n_rec) / 4.0,
+                        (3 if sip > 3 else sip) / 3.0))
+        else:
+            row.extend((0.0,) * NAME_DIM)
+        # 141..162: Longest-suffix phrase copy candidates.
+        copy_vals = model.copy_feat.get(w)
+        if copy_vals is None:
+            row.extend((0.0,) * COPY_FEATURE_DIM)
+        else:
+            row.extend(copy_vals)
+        # 163..166: contextual token odds; 167..187: induced class anchors
+        row.extend(odds_features(model, w, speech, sentb))
+        row.extend(anchor_features(model, w, avals))
     model.contrasts.append([u - v for u, v in zip(*rows)])
