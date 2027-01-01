@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import cases, feedback, runner, splits
+from . import cases, contrast, feedback, runner, splits, trace
 
 
 def summary(result):
@@ -38,8 +38,23 @@ def main():
     )
     replay = commands.add_parser("replay", help="restore and verify development losses")
     replay.add_argument("run", type=Path)
-    replay.add_argument(
-        "--story", type=int, help="zero-based row from compare, also show difficult bytes"
+    replay.add_argument("--story", type=int, help="zero-based row from compare, also show difficult bytes")
+    capture = commands.add_parser("trace", help="export prefix decisions from a trusted cal/dev run")
+    capture.add_argument("run", type=Path)
+    capture.add_argument("out", type=Path, help="new JSONL file")
+    capture.add_argument("--story", type=int, help="limit to one zero-based story")
+    capture.add_argument("--words", action="store_true", help="inspect the Record 8/9 word channel")
+    capture.add_argument("--disable", choices=trace.DISABLE, help="Record 9 inference ablation")
+    pair = commands.add_parser("contrast", help="align word decisions in two or four JSONL traces")
+    pair.add_argument("base", type=Path)
+    pair.add_argument("candidate", type=Path)
+    pair.add_argument(
+        "--singles",
+        type=Path,
+        nargs=2,
+        metavar=("A", "B"),
+        default=(),
+        help="with neither and both as positional inputs, supply A alone and B alone",
     )
     for command, help_text in [
         ("freeze", "lock a dev result for independent review"),
@@ -68,6 +83,10 @@ def main():
                 raise ValueError("ablation did not recover the reference losses")
         elif args.action == "replay":
             result = runner.replay(args.run, args.story)
+        elif args.action == "trace":
+            result = trace.export(args.run, args.out, args.story, args.words, args.disable)
+        elif args.action == "contrast":
+            result = contrast.compare(args.base, args.candidate, args.singles)
         elif args.action == "select":
             result = cases.select(args.runs)
         elif args.action == "probe":
