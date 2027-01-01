@@ -30,13 +30,14 @@ def select(folders):
     return {"cal_bpb": scores, "selected": selected}
 
 
-def inspect_prefix(model, prefix, continuations, fields):
+def inspect_prefix(model, prefix, continuations, fields, *, cumulative=False):
     """Compare exact UTF-8 continuations from independent resets of the same prefix."""
     if not continuations:
         raise ValueError("need at least one continuation")
     if len(set(continuations)) != len(continuations):
         raise ValueError("duplicate continuation")
     costs = {}
+    paths = {}
     baseline = None
     for text in continuations:
         model.reset()
@@ -59,11 +60,19 @@ def inspect_prefix(model, prefix, continuations, fields):
         elif state != baseline:
             raise RuntimeError("model state drifted across resets")
         bits = 0.0
+        path = []
         for b in text.encode():
             bits += judge.validate_probs_and_nll(model.predict(), b)
+            if cumulative:
+                path.append(bits)
             model.update(b)
         costs[text] = bits
-    return {"bits": costs, "state": baseline}
+        if cumulative:
+            paths[text] = path
+    result = {"bits": costs, "state": baseline}
+    if cumulative:
+        result["cumulative_bits"] = paths
+    return result
 
 
 def probe(folder, prefix, continuations, fields):
