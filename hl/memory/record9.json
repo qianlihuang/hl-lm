@@ -1,0 +1,57 @@
+{
+  "record": 9,
+  "pr": 11,
+  "revision": "05221b6c7309357c71b025818ae7ccab5ac1138e",
+  "seed": 8122026,
+  "stage": "dev",
+  "fit_sha256": "a449b8d870c93ce2ceb98ffd3c39e2e7a33bec5d0f792692f9c1245aff4572bf",
+  "eval_sha256": "3a0ba06eb964184c59704a9e9a6cdd5453822437d8fd2ceca2de26f86290caac",
+  "artifact_sha256": "fb56fab627039d0a32e2193103aa2555ceaa4d78c8649594676612615c2d2fc2",
+  "stories": 1250,
+  "bytes": 989521,
+  "bits": {
+    "neither": 771421.1494689166,
+    "svd": 766293.682702683,
+    "em": 768004.6165699874,
+    "both": 764835.469017435
+  },
+  "new": {
+    "channel": {
+      "base_absent": 354,
+      "base_inactive": 7,
+      "candidate_absent": 354,
+      "candidate_inactive": 7,
+      "common": 99770,
+      "gained": 0,
+      "group_bits": 3861.6668125978026,
+      "lost": 0,
+      "rank_better": 24837,
+      "rank_worse": 16254,
+      "within_bits": 5717.077967538076,
+      "word_bits": 9578.744780136056
+    },
+    "first_bits": 4220.650246339378,
+    "rest_bits": 4943.499817675166,
+    "words": 100131
+  },
+  "repeat": {
+    "channel": {
+      "base_absent": 21,
+      "base_inactive": 11,
+      "candidate_absent": 21,
+      "candidate_inactive": 11,
+      "common": 99556,
+      "gained": 0,
+      "group_bits": -3518.732151425355,
+      "lost": 0,
+      "rank_better": 5407,
+      "rank_worse": 10066,
+      "within_bits": 236.29157666348928,
+      "word_bits": -3282.4405747619335
+    },
+    "first_bits": -2177.001529098139,
+    "rest_bits": -473.9816650569588,
+    "words": 99588
+  },
+  "separator_bits": 72.51358162215729
+}

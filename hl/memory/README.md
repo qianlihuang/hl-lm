@@ -1,57 +1,101 @@
-# Prior Findings & Failure Modes (`hl/memory/`)
+# Evidence for the next experiment
 
-Compact, reproducible lessons from earlier HL-LM iterations. Update this file when a finding is verified with a controlled comparison or offline regression test; keep raw stories, large artifacts, and private logs out of the repository.
+[PR #8](https://github.com/qianlihuang/hl-lm/pull/8) was closed without merging.
+The accepted [Record 8](https://github.com/qianlihuang/hl-lm/commit/85b77dcf021e397ee4f6fb3be62f13d66da67f44)
+came from [PR #10](https://github.com/qianlihuang/hl-lm/pull/10). Keep the two histories separate.
+Positive gains below mean fewer bits. All examples are development evidence.
 
----
+Run `python3 -m unittest discover -s tests -p 'test_hl*.py'` offline. Named checks below
+exercise a controlled example or verify the arithmetic of stored aggregates. Only a
+fresh replay with the original recipe can verify an empirical result end to end.
+Add a lesson when a check changes a decision. Include the source revision, scope,
+counterexample, retry condition and a test. Leave traces, stories and artifacts out of git.
 
-## 1. In-Sample Calibration Reversal (`mixid.json`)
+### Check support before tuning word scores
 
-- **Failure**: Training a candidate on full `fit` (22,500 stories = `inner + cal`) and selecting hyperparameters on `cal` (2,500 stories) evaluates on already-seen stories.
-- **Evidence**: On the Record #8 `mixid` identity-channel sweep (`λ ∈ [0.0, 1.0]`, stored in [`mixid.json`](mixid.json) and tested in `tests/test_hl_cases.py`):
-  - In-sample selection chose **`λ = 1.0`**, which degraded 817 unseen stories from `0.823228` to **`0.826676 bpb`** (`-0.003448` vs. baseline).
-  - Out-of-fold selection chose **`λ = 0.4`**, which improved the same 817 stories to **`0.822697 bpb`** (`+0.000531` vs. baseline).
-  - Decision swing from changing only the calibration split: **`+0.003979 bpb`**.
-- **Rule**: Always train calibration candidates on `inner` (`--stage cal`), select on `cal`, then refit the winner on `fit` (`hl refit`).
+**Scope** [Record 9](https://github.com/qianlihuang/hl-lm/commit/05221b6c7309357c71b025818ae7ccab5ac1138e),
+same fitted model with both spectral paths disabled or enabled at inference on dev.
+[Four-arm evidence](record9.json) covers 199,719 word starts. Of these, 199,326
+had positive target mass on both sides, 375 had no target and 18 had no active word channel.
 
----
+**Counterexample** Enabling both paths saved 6,586 final bits overall, yet cost 2,177
+at repeated word starts. On supported repeats the word channel lost 3,519 bits in
+group allocation and gained 236 within the group. Rank still worsened on 10,066 targets.
+The same public byte predictions can also hide a missing word.
 
-## 2. Separator Runs Can Overwrite `prev_word` State
+**Retry** First test support and an unchanged control. To test a repeat prior, preserve
+within-group scores, use prefix-only features, and count losses on new words as well.
+Compare the complete byte score. Post-hoc repeat labels are unavailable at prediction time.
 
-- **Failure**: In the closed Record #8 update path, after `"He met a girl named Lily"`, committing `Lily` saw `prev_word == " "` because the intervening space run had overwritten the previous word field. That silently disabled the `"named"` / `"called"` lead-switch rule while sentence-start and pronoun rules still fired.
-- **Check**: Before attributing gains or debugging a lexical trigger, inspect scalar model state directly with `python3 -m hl probe <run> "<prefix>" <cont1> <cont2> --state <field>`. Covered by `test_gap_can_mask_named_cue` in `tests/test_hl_cases.py`.
+Checks `test_hl_trace.Observe.test_three_faults_indistinguishable_from_byte_losses`
+and `test_hl_memory.Memory.test_spectral_interaction`.
 
----
+### Measure the combination
 
-## 3. Single-Branch Gains Are Not Additive
+**Scope** [PR #8 head](https://github.com/qianlihuang/hl-lm/commit/c7a403f1bdd3d5eebe49954486d68f1aa0230b19)
+and post-freeze development variants relative to
+[Record 7](https://github.com/qianlihuang/hl-lm/commit/7182ff4346e48a64ad7fb25659f1c199c69c85c3).
 
-- **Failure**: Adding three independent post-freeze Record #8 branch deltas (`morph`, first-mention name prior, comma-name context) predicted `+0.005297 bpb` over Record #7 on `dev`.
-- **Observed**: Retraining the combined model yielded **`+0.004916 bpb`** on `dev` — **377 bits** were double-counted across overlapping predictions.
-- **Rule**: Estimate the bit ceiling of affected positions before coding, retrain combined mechanisms from scratch on aligned `dev`, and verify clean disablement with `python3 -m hl compare ... --expect-equal`.
+**Counterexample** [Adding](pr8.json) morphology, first-mention and comma-context gains
+to the PR #8 gain predicted +0.005297 bpb. The combined refit gave +0.004916,
+377 fewer bits saved. The [Record 9](record9.json) inference experiment also saved
+1,958 fewer bits than the sum of its two separate effects.
 
----
+**Retry** Measure neither, each alone and both together on the same stories. Verify
+disablement against the matching baseline. Refit when a change affects training.
 
-## 4. Separate Generalizable Gains from Frequent-Name Memorization
+Checks `test_hl_memory.Memory.test_closed_pr_controls` and
+`test_hl_contrast.Attribution.test_joint_interaction_and_matching_stories`.
 
-- **Observation**: On 1,000 fresh stories, Record #8 improved over Record #7 by `+0.003220 bpb` (`0.826480 -> 0.823260`), with ~65% of saved bits concentrated on the first-mention spelling of recurring names (~0.44% of bytes). Under equal-length name substitution on the same stories, Record #8 regressed by **`-0.000766 bpb`** (`0.875057 -> 0.875823`). By contrast, the morphology branch kept its gain across both original (`+0.000472`) and renamed (`+0.000490`) stories.
-- **Rule**: Report byte slices (`word_start` is ~20% of bytes and ~57% of `dev` loss on Record #7) and check entity/name robustness alongside `dev` bpb.
+### Separate entity transfer from familiar spellings
 
----
+**Scope** [PR #8](https://github.com/qianlihuang/hl-lm/commit/c7a403f1bdd3d5eebe49954486d68f1aa0230b19)
+vs Record 7 on 1,000 additional stories and [equal-length name replacements](pr8.json).
 
-## 5. What Worked and What Failed Through Record #7
+**Counterexample** +0.003220 bpb became −0.000766 with substitutions. About 65% of
+the original savings came from first mentions of the replaced names. The morphology
+variant relative to PR #8 retained +0.000472 and +0.000490 respectively.
 
-- **Worked**:
-  - Within-story recurrence statistics separated from global corpus frequency (major driver of Record #7's `-0.037 bpb` jump over Record #6, while also cutting 4-gram generation repetition).
-  - Discounting overlapping evidence when cache, topic, and skip-pair cues point to the same already-seen word (stacking them naively regressed `dev` by `0.0168 bpb`).
-  - Fallback-only class skip-pairs (consulted only when exact word skip-pairs miss).
-- **Failed / Not worth complexity**:
-  - Expanding word classes from 128 to 256, or splitting directional left/right class codebooks (all regressed vs. Record #6).
-  - Merging character names into skip-pair tables (`-0.0005 bpb` regression).
-  - Always-on class skip-pairs alongside exact word skip-pairs (tiny bit gain, higher tail losses).
+**Retry** Report both panels. To test reference resolution, swap earlier roles while
+holding the target continuation fixed. Renaming also changes spelling and gender cues.
 
----
+Check `test_hl_memory.Memory.test_closed_pr_controls`.
 
-## 6. High-Leverage Directions for Next Model Records
+### Inspect state at the right boundary
 
-1. **Prefix-observable channel gating**: Calibrate weights across word, class, recurrence, topic, and spelling channels using only causal prefix reliability signals (context support, candidate coverage, repeat distance).
-2. **Recall vs. ranking at `word_start`**: High-loss `word_start` bytes (≥ 6 bits) have low top-32 candidate recall (~50.6% in Record #8 diagnostics); measure recall and reranking errors separately.
-3. **Transferable morphology and entity slots**: Mechanisms that improve both in-distribution stories and unseen character names.
+**Scope** [PR #8](https://github.com/qianlihuang/hl-lm/commit/c7a403f1bdd3d5eebe49954486d68f1aa0230b19)
+stored a previous run. [Record 9](https://github.com/qianlihuang/hl-lm/commit/05221b6c7309357c71b025818ae7ccab5ac1138e)
+stores a committed word and an unfinished prefix.
+
+**Counterexample** A space displaced the cue `named` when committing `Lily` in PR #8.
+Probing `prev_word` on Record 9 fails. In the [guide](../README.md), before punctuation,
+`last_lower` is `named` and `prefix` is `Lily`.
+
+**Retry** Compare continuations from reset first. Recheck field meanings on a new revision.
+
+Checks `test_hl_cases.Cases.test_gap_can_mask_named_cue` and
+`test_hl_guide.Guide.test_name_boundary_example`.
+
+### Select weights out of sample
+
+**Scope** The [mixid sweep](mixid.json) around
+[PR #8](https://github.com/qianlihuang/hl-lm/commit/c7a403f1bdd3d5eebe49954486d68f1aa0230b19)
+had 817 additional stories for the frozen decision.
+
+**Counterexample** Selecting on seen stories chose λ = 1.0 and worsened 0.823228 to
+0.826676 bpb. Independent calibration chose 0.4 and reached 0.822697. The 0.003979
+difference between choices includes avoiding a regression. The gain over λ = 0 was 0.000531.
+
+**Retry** Fit on `inner`, choose on `cal`, refit on `fit`, and evaluate on `dev`.
+Recheck the choice on a new recipe before reusing any weight.
+
+Check `test_hl_cases.Cases.test_pr_8_mixid`.
+
+## Earlier leads to recheck
+
+[Record 7](https://github.com/qianlihuang/hl-lm/pull/7) separated within-story
+recurrence from corpus frequency and discounted overlapping cache, topic and
+skip-pair evidence. Class fallback helped on missing exact pairs. Larger or
+directional class tables, merging names into skip pairs, and always-on class pairs
+had poor trade-offs in that search. Re-estimate the affected bits and compare
+fallback-only against always-on in the current model before reviving those ideas.
