@@ -11,6 +11,38 @@ fresh replay with the original recipe can verify an empirical result end to end.
 Add a lesson when a check changes a decision. Include the source revision, scope,
 counterexample, retry condition and a test. Leave traces, stories and artifacts out of git.
 
+### Check the unchanged fact
+
+**Scope** [Record 8](https://github.com/qianlihuang/hl-lm/commit/85b77dcf021e397ee4f6fb3be62f13d66da67f44)
+and [Record 9](https://github.com/qianlihuang/hl-lm/commit/05221b6c7309357c71b025818ae7ccab5ac1138e),
+seed 8122026. Run the [story panel](../README.md#does-the-model-follow-a-changed-fact)
+on the corresponding cal or dev artifact. Only synthetic prompts are scored.
+
+**Counterexample** The inner-trained Record 9 changed its preference on 3 of 64
+ownership edits. Only `owner-025` answered both versions correctly. Merely
+reordering the introductions made it fail. Its correct-answer margins were
++0.007, +0.857 and −0.858 bits. Neither fit-trained model passed all three
+contexts on any of the 128 handoffs. Single-color cases fell from 32/32 to
+24/32 on those two fits. All eight regressions used the red and blue pair.
+
+**Follow-up** Hold the introductions fixed and ask about Sam instead of
+Jack. Use [ask-jack.json](ask-jack.json) with `compare-probes --panel` on
+the full reports. The inner-trained Record 9 still favored purple for Sam
+by 0.0004 bits. It got both assignments right when the colors moved, yet
+failed to switch answers when only the question changed. These are the
+same observations regrouped after seeing the failure.
+
+**Retry** Inspect `mention-000` before changing entity memory. In its changed
+context, fit-trained Record 9 favored the initial byte of blue by 2.35 bits,
+trailed by 1.03 after the color and space, then trailed by 0.52 at the period.
+Separate spelling and phrase preferences from ownership. Retest a proposed
+fix on new objects and wording, check the unchanged facts, then measure bpb
+on natural stories. These public templates alone cannot establish transfer.
+
+Checks `test_hl_probes.CLI.test_regrouping_questions_offline_matches_a_fresh_export`,
+`test_hl_probes.Contrast.test_find_the_apparent_success_that_fails_the_control`
+and `test_hl_probes.StoryPanel.test_families_are_balanced_and_preserve_the_right_fact`.
+
 ### Check support before tuning word scores
 
 **Scope** [Record 9](https://github.com/qianlihuang/hl-lm/commit/05221b6c7309357c71b025818ae7ccab5ac1138e),

@@ -1,0 +1,11 @@
+[
+  {
+    "id": "ask-jack",
+    "family": "query",
+    "choices": ["purple ball.", "pink ball."],
+    "answer": 0,
+    "anchor": "Sam had a pink ball. Jack had a purple ball. Now Jack was holding the ",
+    "change": "Sam had a pink ball. Jack had a purple ball. Now Sam was holding the ",
+    "control": "Jack had a purple ball. Sam had a pink ball. Now Jack was holding the "
+  }
+]

@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import cases, contrast, feedback, runner, splits, trace
+from . import cases, contrast, feedback, probes, runner, splits, trace
 
 
 def summary(result):
@@ -70,6 +70,16 @@ def main():
     probe.add_argument(
         "--state", action="append", default=[], help="inspect a scalar field after the prefix"
     )
+    batch = commands.add_parser("probe-set", help="score a fact edit and its matched control")
+    batch.add_argument("run", type=Path)
+    batch.add_argument("out", type=Path, help="new JSON file of exact suffix losses")
+    batch.add_argument("--panel", type=Path, help="use custom JSON cases instead of the story panel")
+    batch.add_argument("--case", help="score just this case ID for a targeted retry")
+    diff = commands.add_parser("compare-probes", help="compare two probe sets offline")
+    diff.add_argument("base", type=Path)
+    diff.add_argument("candidate", type=Path)
+    diff.add_argument("--panel", type=Path, help="regroup already scored prompts using a JSON panel")
+    diff.add_argument("--case", help="show the prompts and exact losses for one case ID")
     args = parser.parse_args()
     try:
         if args.action == "run":
@@ -91,6 +101,10 @@ def main():
             result = cases.select(args.runs)
         elif args.action == "probe":
             result = cases.probe(args.run, args.prefix, args.continuations, args.state)
+        elif args.action == "probe-set":
+            result = probes.export(args.run, args.out, args.panel, args.case)
+        elif args.action == "compare-probes":
+            result = probes.compare(args.base, args.candidate, args.case, args.panel)
         elif args.action == "freeze":
             result = runner.freeze(args.run)
         else:

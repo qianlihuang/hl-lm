@@ -62,6 +62,87 @@ python3 -m hl confirm artifacts/cand_a_dev
 In Record 9, `last_lower` is the committed word `named` and `prefix` is the unfinished run `Lily`.
 Omit the state flags for other model layouts. Both continuations work through the public byte interface.
 
+### Does the model follow a changed fact?
+
+Change who receives a ball, then separately reorder the two transfers without
+changing who gets it. The answer should switch only on the first edit. Try
+one case after the [offline toy run](#compare-the-same-decisions) below.
+Self-comparison must have zero fixes and regressions, even if the model is wrong.
+
+```bash
+python3 -m hl probe-set artifacts/toy artifacts/toy-pairs.json --case handoff-000
+python3 -m hl compare-probes artifacts/toy-pairs.json artifacts/toy-pairs.json --case handoff-000
+```
+
+Omit `--case` on export for the full [story panel](stories.py). Each row has
+an **anchor**, a **change** requiring the opposite answer and a **control**
+requiring the original answer. The two exact suffixes stay fixed. The 32
+`mention` rows change the only color, 64 `owner` rows exchange two initial
+colors and 128 `handoff` rows exchange two recipients. Controls reorder
+independent sentences. Rows reuse templates and prefixes. Treat these as
+development diagnostics, never as independent stories or a selection score.
+
+1. Run `python3 -m hl probe-set RUN OUT.json` for each trusted cal or dev run
+   in its matching checkout. Use fresh paths under `artifacts/`. Each exact
+   UTF-8 suffix is scored from reset, then all six scores are checked in
+   reverse order. The scorer never supplies the label to the model.
+2. Run `python3 -m hl compare-probes BASE.json CANDIDATE.json`. Comparison
+   needs only the reports. It checks the panel including row order and labels,
+   the observer, scorer and folds. A checksum catches accidental edits.
+3. Start with `example_broken` or `example_failed_control`. Add `--case ID` to
+   the comparison to see both loss matrices in anchor, change, control order.
+   Columns follow `choices`. For a fast retry, pass `--case ID` at export in
+   both checkouts. Check the full panel and ordinary bpb before drawing conclusions.
+
+Within each cell, `candidate_cumulative_bits` and `base_cumulative_bits` give
+the loss through each successive UTF-8 byte. The last entry equals the whole
+suffix loss. For `mention-000`, compare entries 4 and 5 (counting from 1)
+of the red and blue paths respectively to include the space after the color.
+This reveals whether a preference changes before or after the noun without
+reloading either model. See the [Record 9 examples](memory/README.md#check-the-unchanged-fact).
+
+`flips` counts changed preferences in either direction. `pair_correct` requires
+both anchor and change right. `all_correct` also requires the control right.
+`fixed` and `broken` track this last test by ID. `control_flips` counts strict
+reversals on the neutral edit. Ties count per context and earn neither a win
+nor a flip. A margin is the incorrect loss minus the correct loss in bits.
+For margins a, b, c, the log odds move by a + b toward the new answer and
+by a − c toward that answer on the control. `mean_shift_bits` averages a + b,
+cancelling a fixed spelling preference. Compare `mean_abs_shift_bits` and
+`mean_abs_control_bits` to see how much either edit moves the odds. These
+are conditional contrasts, separate from bits saved on the corpus.
+
+To add new situations, pass `--panel PATH` with a JSON array like this one.
+IDs must be unique. `answer` indexes the anchor and control choice from zero.
+Shared prefixes with the same two choices must agree on the correct suffix.
+Neither suffix may be a prefix of the other. Check the meaning of each edit
+yourself. The exported report includes the supplied text. Keep it local and
+use only synthetic or permitted development material.
+
+```json
+[
+  {"id":"key-1", "family":"location", "choices":["box.", "bag."], "answer":1,
+   "anchor":"The key is in the bag. It is in the ",
+   "change":"The key is in the box. It is in the ",
+   "control":"In the bag is the key. It is in the "}
+]
+```
+
+You can also regroup questions after export. With two full story reports,
+keep the same story and ask about Jack, then Sam. This uses the questions
+already scored for `owner-025` and `owner-024` and needs no model or data.
+
+```sh
+python3 -m hl compare-probes base.json candidate.json --panel hl/memory/ask-jack.json --case ask-jack
+```
+
+On `compare-probes`, `--panel` uses the same JSON format as `probe-set`.
+Both reports must match on the original panel and observer. Each prefix
+must already have both choices together and the same expected completion.
+Choice order may change. Conflicting saved losses for repeated prompts fail
+the check. The result includes both panel digests. Regrouping the same
+losses helps diagnose a failure, but provides no independent test data.
+
 ### Paired Feedback (`hl/feedback.py`)
 
 `compare` enforces identical stage, `fit_sha256`, `eval_sha256`, `environment`, and aligned per-story IDs and byte lengths. It reports:
