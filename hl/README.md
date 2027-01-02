@@ -152,6 +152,51 @@ losses helps diagnose a failure, but provides no independent test data.
 - Four post-hoc byte slices (`word_start`, `word_inside`, `gap_start`, `gap_inside`)
 - Top 5 improved (`best`) and regressed (`worst`) story indices for targeted `replay --story`
 
+### Compare delivery costs and warm speed
+
+Use `costs` to ask how many bytes a lower bpb might save if it persists on
+another volume of similar text. Existing aligned runs work offline. No model,
+dataset or new timing run is required for the first command.
+
+```bash
+python3 -m hl costs artifacts/base_dev artifacts/cand_a_dev --bytes 100000000
+```
+
+For timing, run each `measure` command in the checkout that produced that
+artifact, with the same interpreter and flags. Use fresh output paths, the
+same machine, CPU allocation, load, story range and repeat count.
+
+```bash
+python3 -m hl measure artifacts/base_dev artifacts/base-time.json --start 0 --stories 32
+python3 -m hl measure artifacts/cand_a_dev artifacts/cand-time.json --start 0 --stories 32
+python3 -m hl costs artifacts/base_dev artifacts/cand_a_dev --bytes 100000000 \
+    --measurements artifacts/base-time.json artifacts/cand-time.json
+```
+
+Each measurement loads a trusted local model once, warms it on the first
+selected story, then times three passes by default. Every story starts with
+a reset and must reproduce its stored loss. Warm throughput divides all timed
+bytes by all timed seconds. It excludes loading and warm-up and includes the
+judge's full distribution checks. The report keeps individual times, the new
+load time and the original run's combined load and score time separate.
+Platform checks cannot establish identical hardware or machine load.
+
+Loss and the paired 95% story interval always cover the full aligned fold.
+The default text volume is the number of scored bytes. Positive
+`net_saved_bytes` favours the candidate. It equals text volume times
+`gain_bpb / 8` minus the extra bytes delivered once. The interval projects
+the loss uncertainty only. These are ideal coding estimates.
+
+- Use `text_only_saved_bytes` when both models are already available.
+- `artifact` charges for the saved model. With measurements,
+  `artifact_plus_source` also charges for uncompressed source using the
+  judge's definition. A native binary may have a different size.
+- `candidate_saves` reports which side of `break_even_bytes` favours
+  the candidate, or `always`, `never` or `tie` if there is no positive
+  crossing. Positive `warm_extra_seconds` means a longer evaluation at
+  the measured rates. Use speed and memory budgets appropriate to your
+  workload. These commands leave selection and official scoring unchanged.
+
 ### Compare the same decisions
 
 From a clean checkout, run this offline null control. It should report zero saved bits and all ties.
