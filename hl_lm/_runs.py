@@ -25,6 +25,7 @@ except ImportError:
     class cython:
         compiled = False
         cclass = staticmethod(lambda cls: cls)
+        ccall = staticmethod(lambda fn: fn)
 
         @staticmethod
         def boundscheck(_flag):
@@ -1079,19 +1080,22 @@ def columns(bases, pairs, uni, first, slopes):
     return bases, (array('i', letters), array('i', classes)), rates
 
 
-def _decode(stream: cython.uchar[::1]):
+def _decode(stream):
     """Read one column of unsigned variable-length integers in bulk."""
-    values: cython.uint[::1] = array('I', [0]) * len(stream)
+    if not stream:
+        return array('I', [0])
+    buf: cython.const_uchar[::1] = stream
+    values: cython.uint[::1] = array('I', [0]) * len(buf)
     i: Py_ssize_t
     n: Py_ssize_t = 0
     shift: cython.uint = 0
     digit: cython.uint
-    for i in range(len(stream)):
-        if shift > 28 or (shift == 28 and stream[i] >= 16):
+    for i in range(len(buf)):
+        if shift > 28 or (shift == 28 and buf[i] >= 16):
             raise ValueError("Count exceeds 32 bits")
-        digit = stream[i] & 127
+        digit = buf[i] & 127
         values[n] |= digit << shift
-        if stream[i] < 128:
+        if buf[i] < 128:
             n += 1
             shift = 0
         else:
@@ -1103,109 +1107,31 @@ def _decode(stream: cython.uchar[::1]):
 
 @cython.cclass
 class FrozenCounts:
-    """Index the existing sorted suffix columns without building a dict per row.
+    """Flat open-addressed count table avoiding per-row Python dicts.
 
-    Use open addressing with full keys. Slots point into an integer array.
-    Each entry is the key length, reversed key, row size and label/count pairs.
-    The retained packed columns allow exact reserialization after load.
+    Each entry in `data` stores: key length n, reversed key (n uints),
+    row size sz, and sz ascending (label, count) pairs.
     """
     data: cython.uint[::1]
     slots: cython.uint[::1]
-    _packed: object
     rows: dict
-
-    @property
-    def packed(self):
-        return self._packed
 
     @property
     def hot(self):
         return self.rows
 
-    def __init__(self, columns, key_type):
-        self._packed = columns
+    def __init__(self, n_rows: Py_ssize_t, n_events: Py_ssize_t, n_key_syms: Py_ssize_t):
         self.rows = {}
-        heads: cython.uchar[::1] = columns[0]
-        steps: cython.uint[::1] = _decode(columns[1])
-        tails: cython.uint[::1] = _decode(columns[2])
-        sizes: cython.uint[::1] = _decode(columns[3])
-        labels: cython.uint[::1] = _decode(columns[4])
-        counts: cython.uint[::1] = _decode(columns[5])
-        cap: Py_ssize_t = 1 + 2 * (len(heads) + len(counts))
-        i: Py_ssize_t
-        for i in range(len(heads)):
-            cap += (heads[i] >> 4) + (heads[i] & 15)
-        if cap > 0xffffffff or len(sizes) != len(heads) or len(counts) != len(labels):
-            raise ValueError("Invalid count table dimensions")
+        cap: Py_ssize_t = 1 + 2 * n_rows + n_key_syms + 2 * n_events
+        if cap > 0xffffffff:
+            raise ValueError("Count table exceeds 32-bit offset space")
         self.data = array('I', [0]) * cap
-        self.slots = array('I', [0]) * (1 << (3 * len(heads) // 2).bit_length())
-        data: cython.uint[::1] = self.data
-        slots: cython.uint[::1] = self.slots
-        mask: Py_ssize_t = len(slots) - 1
-        path: cython.uint[::1] = array('I', [0]) * 9
-        if cython.compiled:
-            cython.declare(j=Py_ssize_t, n=Py_ssize_t, common=Py_ssize_t,
-                           prev=Py_ssize_t, pos=Py_ssize_t, step=Py_ssize_t,
-                           tail=Py_ssize_t, pair=Py_ssize_t, parent=Py_ssize_t,
-                           last=Py_ssize_t, code=Py_ssize_t, w=Py_ssize_t, slot=Py_ssize_t)
-        pos, prev, step, tail, pair = 1, 0, 0, 0, 0
-        prefix = [0] * 8
-        for i in range(len(heads)):
-            common = heads[i] >> 4
-            n = common + (heads[i] & 15)
-            if n > 8 or common > data[prev] or (common == n and n > 0):
-                raise ValueError("Bad count key")
-            data[pos] = n
-            for j in range(common):
-                data[pos + 1 + j] = data[prev + 1 + j]
-            if n:
-                data[pos + 1 + common] = steps[step]
-                step += 1
-                if common < data[prev]:
-                    data[pos + 1 + common] += data[prev + 1 + common]
-                for j in range(common + 1, n):
-                    path[j] = 0
-                    data[pos + 1 + j] = tails[tail]
-                    tail += 1
-            for j in range(common, n):
-                prefix[7 - j] = data[pos + 1 + j]
-            key = key_type(prefix[8 - n:])
-            slot = hash(key) & mask
-            while slots[slot]:
-                slot = (slot + 1) & mask
-            slots[slot] = pos
-            prev = pos
-            pos += n + 1
-            parent = path[n - 1] if n else 0
-            path[n] = pos
-            data[pos] = sizes[i]
-            pos += 1
-            last = 0
-            for j in range(sizes[i]):
-                code = labels[pair]
-                if code < data[parent]:
-                    last += code
-                    if last >= data[parent]:
-                        raise ValueError("Bad parent rank")
-                    w = data[parent + 1 + 2 * last]
-                else:
-                    w = code - data[parent]
-                data[pos] = w
-                data[pos + 1] = counts[pair]
-                pair += 1
-                pos += 2
-            # Wide rows feed index_rows. Retain the short keys on the hot path.
-            if sizes[i] >= 32 or n <= 1:
-                self.rows[key] = self.get(key)
-        if pos != cap or pair != len(labels) or step != len(steps) or tail != len(tails):
-            raise ValueError("Unexpected count table length")
+        self.slots = array('I', [0]) * (1 << (3 * n_rows // 2 + 1).bit_length())
 
+    @cython.ccall
     @cython.boundscheck(False)
     @cython.wraparound(False)
-    def get(self, key, default=None):
-        row: dict = self.rows.get(key)
-        if row is not None:
-            return row
+    def find(self, key) -> Py_ssize_t:
         slots: cython.uint[::1] = self.slots
         data: cython.uint[::1] = self.data
         mask: Py_ssize_t = len(slots) - 1
@@ -1222,21 +1148,417 @@ class FrozenCounts:
                     if value != data[start + 1 + j]:
                         break
                 else:
-                    start += n + 1
-                    row = {}
-                    for j in range(start + 1, start + 1 + 2 * data[start], 2):
-                        row[data[j]] = data[j + 1]
-                    return row
+                    return start + n + 1
             i = (i + 1) & mask
-        return default
+        return 0
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    def get(self, key, default=None):
+        row: dict = self.rows.get(key)
+        if row is not None:
+            return row
+        pos: Py_ssize_t = self.find(key)
+        if not pos:
+            return default
+        data: cython.uint[::1] = self.data
+        row = {}
+        j: Py_ssize_t
+        for j in range(pos + 1, pos + 1 + 2 * data[pos], 2):
+            row[data[j]] = data[j + 1]
+        return row
 
 
-def load_counts(columns, key_type=tuple):
-    """Expand directly into flat rows on the compiled inference path."""
+def _parent_sorted_wide(ft: FrozenCounts, p_pos: Py_ssize_t, cache: dict):
+    """Cache count-sorted word list for wide parent rows (> 64 entries)."""
+    cached = cache.get(p_pos)
+    if cached is not None:
+        return cached
+    fdata: cython.uint[::1] = ft.data
+    psz: Py_ssize_t = fdata[p_pos]
+    pairs = [(fdata[p_pos + 1 + 2 * k + 1], fdata[p_pos + 1 + 2 * k]) for k in range(psz)]
+    pairs.sort(key=lambda kv: (-kv[0], kv[1]))
+    arr = array('I', (w for _, w in pairs))
+    cache[p_pos] = arr
+    return arr
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def _load_levels_frozen(blob):
+    """Decode `pack_levels` directly into FrozenCounts without building per-row dicts."""
+    n_tables, max_depth, mask_thresh_i, is_bytes_b, meta_dims, levels_out = blob
+    mask_thresh: Py_ssize_t = mask_thresh_i
+    is_bytes: cython.bint = is_bytes_b
+    key_type = bytes if is_bytes else tuple
+    fts = [FrozenCounts(nr, ne, nk) for nr, ne, nk in meta_dims]
+    cursors = [1] * n_tables
+    level_starts = [array('I') for _ in range(n_tables)]
+
     if cython.compiled:
-        return FrozenCounts(columns, key_type)
-    from ._tables import unpack
-    return unpack(columns, key_type)
+        cython.declare(
+            d=Py_ssize_t, ti=Py_ssize_t, src_i=Py_ssize_t, idx=Py_ssize_t,
+            st=Py_ssize_t, sz=Py_ssize_t, p=Py_ssize_t, end_p=Py_ssize_t,
+            x=cython.uint, c=cython.uint, bk=Py_ssize_t, bpos=Py_ssize_t,
+            j=Py_ssize_t, k=Py_ssize_t, n_rows_d=Py_ssize_t, r_idx=Py_ssize_t,
+            pos=Py_ssize_t, slot=Py_ssize_t, mask=Py_ssize_t,
+            p_pos=Py_ssize_t, psz=Py_ssize_t, gp_pos=Py_ssize_t, gsz=Py_ssize_t,
+            n_p=Py_ssize_t, n_gp=Py_ssize_t, n_lit=Py_ssize_t, rsz=Py_ssize_t,
+            last=Py_ssize_t, w_u=cython.uint, c_u=cython.uint,
+            kw=cython.uint, kc=cython.uint, common=Py_ssize_t, add_n=Py_ssize_t,
+            prev_len=Py_ssize_t, mask_pos=Py_ssize_t,
+            i_sz_p=Py_ssize_t, i_sz_gp=Py_ssize_t, i_sz_lit=Py_ssize_t,
+            i_lb_p=Py_ssize_t, i_lb_gp=Py_ssize_t, i_lb_lit=Py_ssize_t,
+            i_cn_p=Py_ssize_t, i_cn_gp=Py_ssize_t, i_cn_lit=Py_ssize_t,
+            i_us=Py_ssize_t, i_ut=Py_ssize_t,
+            rev_buf=cython.uint[8], prev_k=cython.uint[8],
+            pw=cython.uint[64], pc=cython.uint[64],
+            rw=cython.uint[64], rc=cython.uint[64],
+            bit_pos=Py_ssize_t[4],
+        )
+    else:
+        rev_buf = [0] * 8
+        prev_k = [0] * 8
+        pw = [0] * 64
+        pc = [0] * 64
+        rw = [0] * 64
+        rc = [0] * 64
+        bit_pos = [0, 0, 0, 0]
+
+    fwd_list = [0] * 8
+    for d in range(max_depth + 1):
+        level_tables = levels_out[d]
+        next_starts = [array('I') for _ in range(n_tables)]
+        for ti in range(n_tables):
+            entry = level_tables[ti]
+            if entry is None:
+                continue
+            (key_blob, mask_bytes_o, sz_p_b, sz_gp_b, sz_lit_b,
+             lb_p_b, lb_gp_b, lb_lit_b, cn_p_b, cn_gp_b, cn_lit_b) = entry
+
+            ft: FrozenCounts = fts[ti]
+            fdata: cython.uint[::1] = ft.data
+            fslots: cython.uint[::1] = ft.slots
+            mask = len(fslots) - 1
+            pos = cursors[ti]
+            cur_starts = next_starts[ti]
+
+            # Build flat reversed-key buffer `keys_flat` of length n_rows_d * d
+            kind = key_blob[0]
+            keys_flat_arr = array('I')
+            if kind == 0:
+                n_rows_d = key_blob[1]
+            elif kind == 1:
+                _, n_rows_d, s_bytes = key_blob
+                s_vals: cython.uint[::1] = _decode(s_bytes)
+                w_u = 0
+                for j in range(n_rows_d):
+                    w_u += s_vals[j]
+                    keys_flat_arr.append(w_u)
+            else:
+                _, fb_tuple, n_unann, u_heads_b, u_steps_b, u_tails_b = key_blob
+                bit_pos[0] = bit_pos[1] = bit_pos[2] = bit_pos[3] = 0
+                fb0 = fb_tuple[0]
+                fb1 = fb_tuple[1]
+                fb2 = fb_tuple[2]
+                fb3 = fb_tuple[3]
+                ann_keys = [array('I'), array('I'), array('I'), array('I')]
+                for src_i in range(n_tables):
+                    if not len(level_starts[src_i]):
+                        continue
+                    ft_src: FrozenCounts = fts[src_i]
+                    sdata: cython.uint[::1] = ft_src.data
+                    prev_arr: cython.uint[::1] = level_starts[src_i]
+                    for idx in range(len(prev_arr)):
+                        st = prev_arr[idx]
+                        sz = sdata[st + d]
+                        end_p = st + d + 1 + 2 * sz
+                        for p in range(st + d + 1, end_p, 2):
+                            x = sdata[p]
+                            if not is_bytes and x == SPACE:
+                                continue
+                            c = sdata[p + 1]
+                            bk = 0 if c == 1 else (1 if c == 2 else (2 if c <= 5 else 3))
+                            bpos = bit_pos[bk]
+                            bit_pos[bk] = bpos + 1
+                            fb_cur = fb0 if bk == 0 else (fb1 if bk == 1 else (fb2 if bk == 2 else fb3))
+                            if (fb_cur[bpos >> 3] >> (bpos & 7)) & 1:
+                                ak = ann_keys[bk]
+                                ak.append(x)
+                                for j in range(d - 1):
+                                    ak.append(sdata[st + 1 + j])
+                for bk in range(4):
+                    keys_flat_arr.extend(ann_keys[bk])
+                if n_unann:
+                    u_heads: cython.const_uchar[::1] = u_heads_b
+                    u_steps: cython.uint[::1] = _decode(u_steps_b)
+                    u_tails: cython.uint[::1] = _decode(u_tails_b)
+                    i_us = i_ut = 0
+                    prev_len = 0
+                    for j in range(len(u_heads)):
+                        common = u_heads[j] >> 4
+                        add_n = u_heads[j] & 15
+                        for k in range(common):
+                            rev_buf[k] = prev_k[k]
+                        if add_n:
+                            w_u = u_steps[i_us]
+                            i_us += 1
+                            if common < prev_len:
+                                w_u += prev_k[common]
+                            rev_buf[common] = w_u
+                            for k in range(common + 1, common + add_n):
+                                rev_buf[k] = u_tails[i_ut]
+                                i_ut += 1
+                        prev_len = common + add_n
+                        for k in range(prev_len):
+                            prev_k[k] = rev_buf[k]
+                            keys_flat_arr.append(rev_buf[k])
+                n_rows_d = len(keys_flat_arr) // d
+
+            if not len(keys_flat_arr):
+                keys_flat_arr.append(0)
+            keys_flat: cython.uint[::1] = keys_flat_arr
+            sz_p: cython.uint[::1] = _decode(sz_p_b)
+            sz_gp: cython.uint[::1] = _decode(sz_gp_b)
+            sz_lit: cython.uint[::1] = _decode(sz_lit_b)
+            lb_p: cython.uint[::1] = _decode(lb_p_b)
+            lb_gp: cython.uint[::1] = _decode(lb_gp_b)
+            lb_lit: cython.uint[::1] = _decode(lb_lit_b)
+            cn_p: cython.uint[::1] = _decode(cn_p_b)
+            cn_gp: cython.uint[::1] = _decode(cn_gp_b)
+            cn_lit: cython.uint[::1] = _decode(cn_lit_b)
+            i_sz_p = i_sz_gp = i_sz_lit = 0
+            i_lb_p = i_lb_gp = i_lb_lit = 0
+            i_cn_p = i_cn_gp = i_cn_lit = 0
+            mask_pos = 0
+            wide_cache = {}
+            gp_wide_cache = {}
+
+            for r_idx in range(n_rows_d):
+                # Reconstruct forward key and write header into fdata[pos]
+                cur_starts.append(pos)
+                fdata[pos] = d
+                for j in range(d):
+                    w_u = keys_flat[r_idx * d + j]
+                    fdata[pos + 1 + j] = w_u
+                    fwd_list[d - 1 - j] = w_u
+                key = key_type(fwd_list[:d])
+                slot = hash(key) & mask
+                while fslots[slot]:
+                    slot = (slot + 1) & mask
+                fslots[slot] = pos
+                row_hdr = pos + d + 1
+
+                # Collect (w, c) items from parent, grandparent, literals
+                rsz = 0
+                big_items = None
+
+                if d > 0:
+                    p_pos = ft.find(key[1:])
+                else:
+                    p_pos = 0
+
+                if p_pos:
+                    psz = fdata[p_pos]
+                    if psz <= 64:
+                        for j in range(psz):
+                            pw[j] = fdata[p_pos + 1 + 2 * j]
+                            pc[j] = fdata[p_pos + 1 + 2 * j + 1]
+                        for j in range(1, psz):
+                            kw = pw[j]
+                            kc = pc[j]
+                            k = j - 1
+                            while k >= 0 and (pc[k] < kc or (pc[k] == kc and pw[k] > kw)):
+                                pw[k + 1] = pw[k]
+                                pc[k + 1] = pc[k]
+                                k -= 1
+                            pw[k + 1] = kw
+                            pc[k + 1] = kc
+                        if mask_thresh > 0 and psz <= mask_thresh:
+                            for j in range(psz):
+                                if (mask_bytes_o[mask_pos >> 3] >> (mask_pos & 7)) & 1:
+                                    w_u = pw[j]
+                                    c_u = cn_p[i_cn_p]
+                                    i_cn_p += 1
+                                    if big_items is None and rsz < 64:
+                                        rw[rsz] = w_u
+                                        rc[rsz] = c_u
+                                        rsz += 1
+                                    else:
+                                        if big_items is None:
+                                            big_items = [(rw[k], rc[k]) for k in range(rsz)]
+                                        big_items.append((w_u, c_u))
+                                mask_pos += 1
+                        else:
+                            n_p = sz_p[i_sz_p]
+                            i_sz_p += 1
+                            last = 0
+                            for j in range(n_p):
+                                last += lb_p[i_lb_p]
+                                i_lb_p += 1
+                                w_u = pw[last]
+                                c_u = cn_p[i_cn_p]
+                                i_cn_p += 1
+                                if big_items is None and rsz < 64:
+                                    rw[rsz] = w_u
+                                    rc[rsz] = c_u
+                                    rsz += 1
+                                else:
+                                    if big_items is None:
+                                        big_items = [(rw[k], rc[k]) for k in range(rsz)]
+                                    big_items.append((w_u, c_u))
+                    else:
+                        p_arr: cython.uint[::1] = _parent_sorted_wide(ft, p_pos, wide_cache)
+                        n_p = sz_p[i_sz_p]
+                        i_sz_p += 1
+                        last = 0
+                        for j in range(n_p):
+                            last += lb_p[i_lb_p]
+                            i_lb_p += 1
+                            w_u = p_arr[last]
+                            c_u = cn_p[i_cn_p]
+                            i_cn_p += 1
+                            if big_items is None and rsz < 64:
+                                rw[rsz] = w_u
+                                rc[rsz] = c_u
+                                rsz += 1
+                            else:
+                                if big_items is None:
+                                    big_items = [(rw[k], rc[k]) for k in range(rsz)]
+                                big_items.append((w_u, c_u))
+                else:
+                    n_p = sz_p[i_sz_p]
+                    i_sz_p += 1
+                    if n_p:
+                        raise ValueError("Missing parent for ranked entries")
+
+                if d > 1:
+                    n_gp = sz_gp[i_sz_gp]
+                    i_sz_gp += 1
+                    if n_gp:
+                        gp_pos = ft.find(key[2:])
+                        if not gp_pos:
+                            raise ValueError("Missing grandparent for ranked entries")
+                        gsz = fdata[gp_pos]
+                        if gsz <= 64:
+                            for j in range(gsz):
+                                pw[j] = fdata[gp_pos + 1 + 2 * j]
+                                pc[j] = fdata[gp_pos + 1 + 2 * j + 1]
+                            for j in range(1, gsz):
+                                kw = pw[j]
+                                kc = pc[j]
+                                k = j - 1
+                                while k >= 0 and (pc[k] < kc or (pc[k] == kc and pw[k] > kw)):
+                                    pw[k + 1] = pw[k]
+                                    pc[k + 1] = pc[k]
+                                    k -= 1
+                                pw[k + 1] = kw
+                                pc[k + 1] = kc
+                            last = 0
+                            for j in range(n_gp):
+                                last += lb_gp[i_lb_gp]
+                                i_lb_gp += 1
+                                w_u = pw[last]
+                                c_u = cn_gp[i_cn_gp]
+                                i_cn_gp += 1
+                                if big_items is None and rsz < 64:
+                                    rw[rsz] = w_u
+                                    rc[rsz] = c_u
+                                    rsz += 1
+                                else:
+                                    if big_items is None:
+                                        big_items = [(rw[k], rc[k]) for k in range(rsz)]
+                                    big_items.append((w_u, c_u))
+                        else:
+                            gp_arr: cython.uint[::1] = _parent_sorted_wide(ft, gp_pos, gp_wide_cache)
+                            last = 0
+                            for j in range(n_gp):
+                                last += lb_gp[i_lb_gp]
+                                i_lb_gp += 1
+                                w_u = gp_arr[last]
+                                c_u = cn_gp[i_cn_gp]
+                                i_cn_gp += 1
+                                if big_items is None and rsz < 64:
+                                    rw[rsz] = w_u
+                                    rc[rsz] = c_u
+                                    rsz += 1
+                                else:
+                                    if big_items is None:
+                                        big_items = [(rw[k], rc[k]) for k in range(rsz)]
+                                    big_items.append((w_u, c_u))
+
+                n_lit = sz_lit[i_sz_lit]
+                i_sz_lit += 1
+                if n_lit:
+                    last = 0
+                    for j in range(n_lit):
+                        last += lb_lit[i_lb_lit]
+                        i_lb_lit += 1
+                        w_u = last
+                        c_u = cn_lit[i_cn_lit]
+                        i_cn_lit += 1
+                        if big_items is None and rsz < 64:
+                            rw[rsz] = w_u
+                            rc[rsz] = c_u
+                            rsz += 1
+                        else:
+                            if big_items is None:
+                                big_items = [(rw[k], rc[k]) for k in range(rsz)]
+                            big_items.append((w_u, c_u))
+
+                # Sort ascending by symbol and write into fdata
+                if big_items is None:
+                    for j in range(1, rsz):
+                        kw = rw[j]
+                        kc = rc[j]
+                        k = j - 1
+                        while k >= 0 and rw[k] > kw:
+                            rw[k + 1] = rw[k]
+                            rc[k + 1] = rc[k]
+                            k -= 1
+                        rw[k + 1] = kw
+                        rc[k + 1] = kc
+                    fdata[row_hdr] = rsz
+                    pos = row_hdr + 1
+                    for j in range(rsz):
+                        fdata[pos] = rw[j]
+                        fdata[pos + 1] = rc[j]
+                        pos += 2
+                    if rsz >= 32 or d <= 1:
+                        row_dict = {}
+                        for j in range(rsz):
+                            row_dict[rw[j]] = rc[j]
+                        ft.rows[key] = row_dict
+                else:
+                    big_items.sort()
+                    rsz = len(big_items)
+                    fdata[row_hdr] = rsz
+                    pos = row_hdr + 1
+                    row_dict = {}
+                    for w_u, c_u in big_items:
+                        fdata[pos] = w_u
+                        fdata[pos + 1] = c_u
+                        pos += 2
+                        row_dict[w_u] = c_u
+                    ft.rows[key] = row_dict
+
+            cursors[ti] = pos
+        level_starts = next_starts
+
+    for ti in range(n_tables):
+        ft = fts[ti]
+        if cursors[ti] != len(ft.data):
+            raise ValueError("Unexpected count table length")
+    return fts
+
+
+def load_levels(blob):
+    """Expand hierarchical packed count tables into FrozenCounts (Cython) or dicts."""
+    if cython.compiled:
+        return _load_levels_frozen(blob)
+    else:
+        from ._tables import unpack_levels
+        return unpack_levels(blob)
 
 
 def index_rows(table):
@@ -1262,21 +1584,73 @@ def _backoff(table, history: tuple, size, index: dict, depth: cython.uchar[::1] 
     if cython.compiled:
         cython.declare(extra=double[::1], w=Py_ssize_t, count=cython.long,
                        row=dict, start=Py_ssize_t, discount=double, scale=double, reserved=double,
-                       labels=cython.int[::1], values=double[::1], i=Py_ssize_t, total=double)
+                       labels=cython.int[::1], values=double[::1], i=Py_ssize_t, total=double,
+                       pos=Py_ssize_t, sz=Py_ssize_t, tot_i=cython.longlong,
+                       p=Py_ssize_t, end_p=Py_ssize_t)
         extra = array('d', [0.0]) * size
     else:
         extra = defaultdict(float)
     longest: dict = {}
     order: Py_ssize_t = 0
     mass: float = 1.0
+    if cython.compiled and isinstance(table, FrozenCounts):
+        ft: FrozenCounts = table
+        fdata: cython.uint[::1] = ft.data
+        for start in range(len(history)):
+            sub = history[start:]
+            idx_row = index.get(sub)
+            if idx_row is not None:
+                if not order:
+                    order = len(history) - start
+                    longest = ft.rows[sub]
+                labels, values, total, reserved = idx_row
+                scale = mass / total
+                for i in range(len(labels)):
+                    w = labels[i]
+                    if depth is not None and not extra[w]:
+                        depth[w] = len(history) - start
+                    extra[w] += values[i] * scale
+                mass = reserved * scale
+                continue
+            pos = ft.find(sub)
+            if not pos:
+                continue
+            sz = fdata[pos]
+            if not sz:
+                continue
+            end_p = pos + 1 + 2 * sz
+            if not order:
+                order = len(history) - start
+                longest = ft.rows.get(sub)
+                if longest is None:
+                    longest = {}
+                    for p in range(pos + 1, end_p, 2):
+                        longest[fdata[p]] = fdata[p + 1]
+            tot_i = 0
+            for p in range(pos + 1, end_p, 2):
+                tot_i += fdata[p + 1]
+            scale = mass / float(tot_i)
+            reserved = 0.0
+            for p in range(pos + 1, end_p, 2):
+                w = fdata[p]
+                count = fdata[p + 1]
+                discount = 0.78 if count == 1 else 1.15 if count == 2 else 1.4
+                if depth is not None and not extra[w]:
+                    depth[w] = len(history) - start
+                extra[w] += (count - discount) * scale
+                reserved += discount
+            mass = reserved * scale
+        return extra, mass, longest, order
+
     for start in range(len(history)):
-        row = table.get(history[start:])
+        sub = history[start:]
+        row = table.get(sub)
         if row:
             if not order:
                 longest = row
                 order = len(history) - start
             if cython.compiled and len(row) >= 32:
-                labels, values, total, reserved = index[history[start:]]
+                labels, values, total, reserved = index[sub]
                 scale = mass / total
                 for i in range(len(labels)):
                     w = labels[i]
@@ -2148,6 +2522,10 @@ def _substitutions(self, history: tuple, depth: Py_ssize_t, lex,
     omega: double[::1] = self.omega
     best, longest, norm = 4, depth, 0.0
     proposals = []
+    lex_frozen: cython.bint = cython.compiled and isinstance(lex, FrozenCounts)
+    if cython.compiled:
+        cython.declare(pos_s=Py_ssize_t, sz_s=Py_ssize_t,
+                       p_s=Py_ssize_t, end_s=Py_ssize_t, tot_s=cython.longlong)
     for i in range(offsets[word], offsets[word + 1]):
         bucket = strength[i]
         weight = omega[bucket]
@@ -2158,7 +2536,36 @@ def _substitutions(self, history: tuple, depth: Py_ssize_t, lex,
         entries = []
         matched = False
         for k in range(n, max(depth, distance - 1), -1):
-            row = lex.get(history[n - k:n - distance] + tail)
+            sub_k = history[n - k:n - distance] + tail
+            if lex_frozen:
+                ft_s: FrozenCounts = lex
+                pos_s = ft_s.find(sub_k)
+                if not pos_s:
+                    continue
+                fdata_s: cython.uint[::1] = ft_s.data
+                sz_s = fdata_s[pos_s]
+                if not sz_s:
+                    continue
+                matched = True
+                longest = max(longest, k)
+                tot_s = 0
+                end_s = pos_s + 1 + 2 * sz_s
+                for p_s in range(pos_s + 1, end_s, 2):
+                    tot_s += fdata_s[p_s + 1]
+                total = float(tot_s)
+                reserve = 0.0
+                for p_s in range(pos_s + 1, end_s, 2):
+                    other = fdata_s[p_s]
+                    count = fdata_s[p_s + 1]
+                    discount = 0.78 if count == 1 else 1.15 if count == 2 else 1.4
+                    reserve += discount
+                    if other >= first:
+                        value = mass * (count - discount) / total
+                        used += value
+                        entries.append((other, value))
+                mass = mass * reserve / total
+                continue
+            row = lex.get(sub_k)
             if not row:
                 continue
             matched = True
@@ -2624,19 +3031,47 @@ def mix_bytes(self, run: dict, end: float, observed: Py_ssize_t):
     depth = seen = width = 0.0
     suffix: bytes = self.suffix
     chars = self.chars
-    for j in range(min(len(suffix), 8), -1, -1):
-        row = chars.get(suffix[-j:] if j else b'')
-        if row:
-            count = sum(row.values())
-            if not depth:
-                depth, seen, width = j, count, len(row)
-            scale = mass / (count + discount * len(row))
-            for b, v in row.items():
-                if not hit[b]:
-                    high[b] = j
-                    hit[b] = v
-                base[b] += scale * v
-            mass = scale * discount * len(row)
+    if cython.compiled and isinstance(chars, FrozenCounts):
+        cython.declare(cpos=Py_ssize_t, csz=Py_ssize_t,
+                       cp=Py_ssize_t, cend=Py_ssize_t, ctot=cython.longlong)
+        fc: FrozenCounts = chars
+        cdata: cython.uint[::1] = fc.data
+        for j in range(min(len(suffix), 8), -1, -1):
+            cpos = fc.find(suffix[-j:] if j else b'')
+            if cpos:
+                csz = cdata[cpos]
+                if not csz:
+                    continue
+                ctot = 0
+                cend = cpos + 1 + 2 * csz
+                for cp in range(cpos + 1, cend, 2):
+                    ctot += cdata[cp + 1]
+                count = float(ctot)
+                if not depth:
+                    depth, seen, width = j, count, csz
+                scale = mass / (count + discount * csz)
+                for cp in range(cpos + 1, cend, 2):
+                    b = cdata[cp]
+                    v = float(cdata[cp + 1])
+                    if not hit[b]:
+                        high[b] = j
+                        hit[b] = v
+                    base[b] += scale * v
+                mass = scale * discount * csz
+    else:
+        for j in range(min(len(suffix), 8), -1, -1):
+            row = chars.get(suffix[-j:] if j else b'')
+            if row:
+                count = sum(row.values())
+                if not depth:
+                    depth, seen, width = j, count, len(row)
+                scale = mass / (count + discount * len(row))
+                for b, v in row.items():
+                    if not hit[b]:
+                        high[b] = j
+                        hit[b] = v
+                    base[b] += scale * v
+                mass = scale * discount * len(row)
 
     for b in range(256):
         char[b] = base[b]
