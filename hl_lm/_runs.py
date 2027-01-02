@@ -24,6 +24,7 @@ try:
 except ImportError:
     class cython:
         compiled = False
+        cclass = staticmethod(lambda cls: cls)
 
         @staticmethod
         def boundscheck(_flag):
@@ -1078,10 +1079,172 @@ def columns(bases, pairs, uni, first, slopes):
     return bases, (array('i', letters), array('i', classes)), rates
 
 
+def _decode(stream: cython.uchar[::1]):
+    """Read one column of unsigned variable-length integers in bulk."""
+    values: cython.uint[::1] = array('I', [0]) * len(stream)
+    i: Py_ssize_t
+    n: Py_ssize_t = 0
+    shift: cython.uint = 0
+    digit: cython.uint
+    for i in range(len(stream)):
+        if shift > 28 or (shift == 28 and stream[i] >= 16):
+            raise ValueError("Count exceeds 32 bits")
+        digit = stream[i] & 127
+        values[n] |= digit << shift
+        if stream[i] < 128:
+            n += 1
+            shift = 0
+        else:
+            shift += 7
+    if shift:
+        raise ValueError("Truncated count")
+    return values[:n]
+
+
+@cython.cclass
+class FrozenCounts:
+    """Index the existing sorted suffix columns without building a dict per row.
+
+    Use open addressing with full keys. Slots point into an integer array.
+    Each entry is the key length, reversed key, row size and label/count pairs.
+    The retained packed columns allow exact reserialization after load.
+    """
+    data: cython.uint[::1]
+    slots: cython.uint[::1]
+    _packed: object
+    rows: dict
+
+    @property
+    def packed(self):
+        return self._packed
+
+    @property
+    def hot(self):
+        return self.rows
+
+    def __init__(self, columns, key_type):
+        self._packed = columns
+        self.rows = {}
+        heads: cython.uchar[::1] = columns[0]
+        steps: cython.uint[::1] = _decode(columns[1])
+        tails: cython.uint[::1] = _decode(columns[2])
+        sizes: cython.uint[::1] = _decode(columns[3])
+        labels: cython.uint[::1] = _decode(columns[4])
+        counts: cython.uint[::1] = _decode(columns[5])
+        cap: Py_ssize_t = 1 + 2 * (len(heads) + len(counts))
+        i: Py_ssize_t
+        for i in range(len(heads)):
+            cap += (heads[i] >> 4) + (heads[i] & 15)
+        if cap > 0xffffffff or len(sizes) != len(heads) or len(counts) != len(labels):
+            raise ValueError("Invalid count table dimensions")
+        self.data = array('I', [0]) * cap
+        self.slots = array('I', [0]) * (1 << (3 * len(heads) // 2).bit_length())
+        data: cython.uint[::1] = self.data
+        slots: cython.uint[::1] = self.slots
+        mask: Py_ssize_t = len(slots) - 1
+        path: cython.uint[::1] = array('I', [0]) * 9
+        if cython.compiled:
+            cython.declare(j=Py_ssize_t, n=Py_ssize_t, common=Py_ssize_t,
+                           prev=Py_ssize_t, pos=Py_ssize_t, step=Py_ssize_t,
+                           tail=Py_ssize_t, pair=Py_ssize_t, parent=Py_ssize_t,
+                           last=Py_ssize_t, code=Py_ssize_t, w=Py_ssize_t, slot=Py_ssize_t)
+        pos, prev, step, tail, pair = 1, 0, 0, 0, 0
+        prefix = [0] * 8
+        for i in range(len(heads)):
+            common = heads[i] >> 4
+            n = common + (heads[i] & 15)
+            if n > 8 or common > data[prev] or (common == n and n > 0):
+                raise ValueError("Bad count key")
+            data[pos] = n
+            for j in range(common):
+                data[pos + 1 + j] = data[prev + 1 + j]
+            if n:
+                data[pos + 1 + common] = steps[step]
+                step += 1
+                if common < data[prev]:
+                    data[pos + 1 + common] += data[prev + 1 + common]
+                for j in range(common + 1, n):
+                    path[j] = 0
+                    data[pos + 1 + j] = tails[tail]
+                    tail += 1
+            for j in range(common, n):
+                prefix[7 - j] = data[pos + 1 + j]
+            key = key_type(prefix[8 - n:])
+            slot = hash(key) & mask
+            while slots[slot]:
+                slot = (slot + 1) & mask
+            slots[slot] = pos
+            prev = pos
+            pos += n + 1
+            parent = path[n - 1] if n else 0
+            path[n] = pos
+            data[pos] = sizes[i]
+            pos += 1
+            last = 0
+            for j in range(sizes[i]):
+                code = labels[pair]
+                if code < data[parent]:
+                    last += code
+                    if last >= data[parent]:
+                        raise ValueError("Bad parent rank")
+                    w = data[parent + 1 + 2 * last]
+                else:
+                    w = code - data[parent]
+                data[pos] = w
+                data[pos + 1] = counts[pair]
+                pair += 1
+                pos += 2
+            # Wide rows feed index_rows. Retain the short keys on the hot path.
+            if sizes[i] >= 32 or n <= 1:
+                self.rows[key] = self.get(key)
+        if pos != cap or pair != len(labels) or step != len(steps) or tail != len(tails):
+            raise ValueError("Unexpected count table length")
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    def get(self, key, default=None):
+        row: dict = self.rows.get(key)
+        if row is not None:
+            return row
+        slots: cython.uint[::1] = self.slots
+        data: cython.uint[::1] = self.data
+        mask: Py_ssize_t = len(slots) - 1
+        i: Py_ssize_t = hash(key) & mask
+        n: Py_ssize_t = len(key)
+        start: Py_ssize_t
+        j: Py_ssize_t
+        value: cython.uint
+        while slots[i]:
+            start = slots[i]
+            if data[start] == n:
+                for j in range(n):
+                    value = key[n - 1 - j]
+                    if value != data[start + 1 + j]:
+                        break
+                else:
+                    start += n + 1
+                    row = {}
+                    for j in range(start + 1, start + 1 + 2 * data[start], 2):
+                        row[data[j]] = data[j + 1]
+                    return row
+            i = (i + 1) & mask
+        return default
+
+
+def load_counts(columns, key_type=tuple):
+    """Expand directly into flat rows on the compiled inference path."""
+    if cython.compiled:
+        return FrozenCounts(columns, key_type)
+    from ._tables import unpack
+    return unpack(columns, key_type)
+
+
 def index_rows(table):
     """Index wide rows in columns. Small rows stay in the dictionary."""
     index = {}
     if cython.compiled:
+        if isinstance(table, FrozenCounts):
+            table = table.hot
         for h, row in table.items():
             if len(row) >= 32:
                 reserved = 0.0
@@ -1094,7 +1257,7 @@ def index_rows(table):
     return index
 
 
-def _backoff(table: dict, history: tuple, size, index: dict, depth: cython.uchar[::1] = None):
+def _backoff(table, history: tuple, size, index: dict, depth: cython.uchar[::1] = None):
     """Interpolate discounted counts, leaving residual mass for the unigram prior."""
     if cython.compiled:
         cython.declare(extra=double[::1], w=Py_ssize_t, count=cython.long,
@@ -1136,22 +1299,49 @@ def _backoff(table: dict, history: tuple, size, index: dict, depth: cython.uchar
     return extra, mass, longest, order
 
 
+def add_topic(self, literal: Py_ssize_t):
+    """Visit one word's document cues at its first literal mention."""
+    indices: cython.int[::1] = self.topics[literal][0]
+    values: double[::1] = self.topics[literal][1]
+    sums: double[::1] = self.topic
+    peaks: double[::1] = self.peaks
+    j: Py_ssize_t
+    w: Py_ssize_t
+    for j in range(len(indices)):
+        w = indices[j]
+        sums[w] += values[j]
+        peaks[w] = max(peaks[w], values[j])
+
+
 def cue_rows(table, raw, size, document=False):
     """Index sparse, signed association scores by the earlier token."""
-    rows = [[] for _ in range(size)]
-    for (u, total), counts in table.items():
-        rows[u] = [(w, log((n + 0.2) / (total * raw[w] + 0.2))) for w, n in counts.items()]
-    if document or not cython.compiled:
+    if document:
+        rows = [(array("i"), array("d"))] * size
+        for (u, total), counts in table.items():
+            rows[u] = (array('i', counts.keys()), array('d', (
+                log((n + 0.2) / (total * raw[w] + 0.2)) for w, n in counts.items())))
         return rows
-    offsets, words, values = array('i', [0]), array('i'), array('d')
-    for row in rows:
-        for w, v in row:
+    if not cython.compiled:
+        rows = [[] for _ in range(size)]
+        for (u, total), counts in table.items():
+            rows[u] = [(w, log((n + 0.2) / (total * raw[w] + 0.2))) for w, n in counts.items()]
+        return rows
+    offsets, words, values = array('i'), array('i'), array('d')
+    for (u, total), counts in table.items():
+        if u < len(offsets):
+            raise ValueError("Cue rows must be sorted by source")
+        while len(offsets) <= u:
+            offsets.append(len(words))
+        for w, n in counts.items():
             words.append(w)
-            values.append(v)
+            values.append(log((n + 0.2) / (total * raw[w] + 0.2)))
+    while len(offsets) <= size:
         offsets.append(len(words))
     return offsets, words, values
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def _summarize(table, history: tuple, size: Py_ssize_t):
     """Sum signed evidence and retain the strongest positive cue separately."""
     if cython.compiled:
@@ -1166,8 +1356,7 @@ def _summarize(table, history: tuple, size: Py_ssize_t):
                 w = words[i]
                 v = values[i]
                 totals[w] += v
-                if v > peaks[w]:
-                    peaks[w] = v
+                peaks[w] = v if v > peaks[w] else peaks[w]
     else:
         totals, peaks = [0.0] * size, [0.0] * size
         for u in history:
@@ -1290,15 +1479,15 @@ def _spectral_prepare(self):
 @cython.wraparound(False)
 def _apply_spectral(self, weights: double[::1], first: Py_ssize_t, share: double[::1],
                     position: float, prep):
-    """Apply centered Document SVD (global + local scene + v0) and EM K=16 lift in one cache-friendly pass."""
+    """Apply global and local document vectors and the EM lift."""
     use_g, ug_arr, use_l, ul_arr, em_k_arr, em_p_arr, n_em_in = prep
     has_em: cython.bint = n_em_in > 0
     if not (use_g or use_l or has_em):
         return
     if cython.compiled:
-        cython.declare(V=Py_ssize_t, R=Py_ssize_t, K=Py_ssize_t, j=Py_ssize_t, r=Py_ssize_t,
-                       w=Py_ssize_t, off=Py_ssize_t, eoff=Py_ssize_t, a=Py_ssize_t, n_em=Py_ssize_t,
-                       tag_j=Py_ssize_t, dg=double, dl=double, vs=double, mix=double, el=double,
+        cython.declare(V=Py_ssize_t, R=Py_ssize_t, j=Py_ssize_t, r=Py_ssize_t,
+                       w=Py_ssize_t, off=Py_ssize_t, a=Py_ssize_t, n_em=Py_ssize_t,
+                       tag_j=Py_ssize_t, dg=double, dl=double, mix=double, el=double,
                        adj=double, sh=double, rep=cython.bint, both_gl=cython.bint,
                        b0=double, b1=double, b2=double, b3=double,
                        b4=double, b5=double, b6=double, b7=double, b8=double, b9=double,
@@ -1311,7 +1500,6 @@ def _apply_spectral(self, weights: double[::1], first: Py_ssize_t, share: double
 
     V = len(weights)
     R = self.doc_R
-    K = self.em_K
     tag_j = self.tag - first if self.tag >= first else -1
     seen: cython.int[::1] = self.seen
 
@@ -1323,71 +1511,78 @@ def _apply_spectral(self, weights: double[::1], first: Py_ssize_t, share: double
     em_k: cython.int[::1] = em_k_arr if has_em else array('i', [0])
     em_p: double[::1] = em_p_arr if has_em else _buffer(1)
     n_em = n_em_in
-    both_gl = use_g and use_l
+    global_on: cython.bint = use_g
+    local_on: cython.bint = use_l
+    both_gl = global_on and local_on
     g_base = b0 + b3 * position
 
-    # Precompute combined vector for the ~97% of words that are unseen with zero lexical share.
-    u_comb_arr = self.doc_ucomb
-    u_comb: double[::1] = u_comb_arr if both_gl else _buffer(1)
+    # Accumulate in small contiguous tiles without changing summation order.
+    W: Py_ssize_t = 16
+    K: Py_ssize_t = self.em_K
+    h: Py_ssize_t
+    start: Py_ssize_t
+    coeff: double
+    combined: double[::1] = _buffer(R)
     if both_gl:
         for r in range(R):
-            u_comb[r] = g_base * ug[r] + b4 * ul[r]
-
-    for j in range(V):
-        if j == tag_j:
-            continue
-        w = first + j
-        rep = seen[w] >= 0
-        sh = share[w]
-        adj = 0.0
-        if both_gl:
-            off = j * R
-            if (not rep) and sh == 0.0:
-                dg = 0.0
+            combined[r] = g_base * ug[r] + b4 * ul[r]
+    # More than one separator prefix may predict a word at this position.
+    # Only committing a word changes either projection.
+    dots: double[::1] = self.doc_dots
+    mixes: double[::1] = self.em_mixes
+    if self.projected_at != self.position:
+        for start in range(0, V, 16):
+            for h in range(16):
+                dots[start + h] = mixes[start + h] = 0.0
+            if both_gl:
                 for r in range(R):
-                    dg += u_comb[r] * V_score[off + r]
-                adj += dg + v0[j] * b6
-            else:
-                dg = 0.0
-                dl = 0.0
-                for r in range(R):
-                    vs = V_score[off + r]
-                    dg += ug[r] * vs
-                    dl += ul[r] * vs
-                adj += dg * (g_base + (b1 if rep else 0.0) + b2 * sh)
-                adj += v0[j] * (b6 + (b7 if rep else 0.0))
-                adj += dl * (b4 + (b5 if rep else 0.0))
-        elif use_g:
-            off = j * R
-            dg = 0.0
-            for r in range(R):
-                dg += ug[r] * V_score[off + r]
-            adj += dg * (g_base + (b1 if rep else 0.0) + b2 * sh)
-            adj += v0[j] * (b6 + (b7 if rep else 0.0))
-        elif use_l:
-            off = j * R
-            dl = 0.0
-            for r in range(R):
-                dl += ul[r] * V_score[off + r]
-            adj += dl * (b4 + (b5 if rep else 0.0))
+                    coeff = combined[r]
+                    off = start * R + r * 16
+                    for h in range(16):
+                        dots[start + h] += coeff * V_score[off + h]
+            if has_em:
+                for a in range(n_em):
+                    coeff = em_p[a]
+                    off = start * K + em_k[a] * 16
+                    for h in range(16):
+                        mixes[start + h] += coeff * em_ratios[off + h]
         if has_em:
-            eoff = j * K
-            mix = 0.0
-            for a in range(n_em):
-                mix += em_p[a] * em_ratios[eoff + em_k[a]]
-            if mix > 1e-6:
-                el = log(mix)
-                if el > 4.0:
-                    el = 4.0
-                elif el < -4.0:
-                    el = -4.0
-                adj += el * (b8 + (b9 if rep else 0.0))
-        if adj != 0.0:
-            if adj > 6.0:
-                adj = 6.0
-            elif adj < -6.0:
-                adj = -6.0
-            weights[j] *= exp(adj)
+            for j in range(V):
+                mix = mixes[j]
+                mixes[j] = max(-4.0, min(4.0, log(mix))) if mix > 1e-6 else 0.0
+        self.projected_at = self.position
+
+    for start in range(0, V, 16):
+        for h in range(min(V - start, W)):
+            j = start + h
+            if j == tag_j or not weights[j]:
+                continue
+            w = first + j
+            rep = seen[w] >= 0
+            sh = share[w]
+            adj = 0.0
+            if both_gl and not rep and sh == 0.0:
+                adj = dots[j] + v0[j] * b6
+            else:
+                if global_on:
+                    dg = 0.0
+                    for r in range(R):
+                        dg += ug[r] * V_score[start * R + r * W + h]
+                    adj += dg * (g_base + (b1 if rep else 0.0) + b2 * sh)
+                    adj += v0[j] * (b6 + (b7 if rep else 0.0))
+                if local_on:
+                    dl = 0.0
+                    for r in range(R):
+                        dl += ul[r] * V_score[start * R + r * W + h]
+                    adj += dl * (b4 + (b5 if rep else 0.0))
+            if has_em:
+                adj += mixes[j] * (b8 + (b9 if rep else 0.0))
+            if adj != 0.0:
+                if adj > 6.0:
+                    adj = 6.0
+                elif adj < -6.0:
+                    adj = -6.0
+                weights[j] *= exp(adj)
 
 
 def _spectral_for_word(self, w: Py_ssize_t, first: Py_ssize_t, V: Py_ssize_t, prep):
@@ -1399,22 +1594,20 @@ def _spectral_for_word(self, w: Py_ssize_t, first: Py_ssize_t, V: Py_ssize_t, pr
     dg = dl = v0_val = em_l = 0.0
     if use_g or use_l:
         R = self.doc_R
-        off = j * R
         V_score = self.doc_V_score
         if use_g:
             for r in range(R):
-                dg += ug[r] * V_score[off + r]
+                dg += ug[r] * V_score[(j // 16 * R + r) * 16 + j % 16]
             v0_val = self.doc_v0[j]
         if use_l:
             for r in range(R):
-                dl += ul[r] * V_score[off + r]
+                dl += ul[r] * V_score[(j // 16 * R + r) * 16 + j % 16]
     if n_em > 0:
-        K = self.em_K
-        eoff = j * K
         mix = 0.0
         em_ratios = self.em_ratios
+        K = self.em_K
         for a in range(n_em):
-            mix += em_p[a] * em_ratios[eoff + em_k[a]]
+            mix += em_p[a] * em_ratios[(j // 16 * K + em_k[a]) * 16 + j % 16]
         if mix > 1e-6:
             em_l = log(mix)
             if em_l > 4.0:
@@ -1424,6 +1617,7 @@ def _spectral_for_word(self, w: Py_ssize_t, first: Py_ssize_t, V: Py_ssize_t, pr
     return dg, dl, v0_val, em_l
 
 
+@cython.boundscheck(False)
 def _context(self, weights: double[::1], first: Py_ssize_t, factor: double[::1],
              share: double[::1], strength: double[::1], position: float,
              speech: cython.bint, history: tuple, target: Py_ssize_t):
@@ -1766,6 +1960,8 @@ def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, fact
     return recent
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def _marginalize(pairs, weights: double[::1], factor: double[::1]):
     """Accumulate in vocabulary order so both implementations agree bit for bit."""
     if cython.compiled:
@@ -1816,7 +2012,8 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
             return
     coeff: double[::1] = self.gap_mixer
     counts: list = self.delimiters
-    symbols: list = self.symbols
+    flags: cython.uchar[::1] = self.separator_flags
+    bits: Py_ssize_t
     followers: dict = self.separators.get(previous, {})
     style: list = self.style
     words: Py_ssize_t = self.position
@@ -1883,7 +2080,11 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
     for i in range(n_iter):
         w = sampled[i] if training else first + i
         space = w == first
-        stop, comma, line, quote, question, shout, apos, dbl_line = symbols[w]
+        bits = flags[w]
+        stop, comma = bits & 1, (bits >> 1) & 1
+        line, quote = (bits >> 2) & 1, (bits >> 3) & 1
+        question, shout = (bits >> 4) & 1, (bits >> 5) & 1
+        apos, dbl_line = (bits >> 6) & 1, (bits >> 7) & 1
         seen = log1p(counts[w])
         pair = log1p(followers.get(w, 0))
         prob = log(max(1e-6, weights[w - first] * factor[w] / mass))
@@ -1923,7 +2124,7 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
             weights[i] *= exp(-6.0 if score < -6.0 else 6.0 if score > 6.0 else score)
 
 
-def _substitutions(self, history: tuple, depth: Py_ssize_t, lex: dict,
+def _substitutions(self, history: tuple, depth: Py_ssize_t, lex,
                    first: Py_ssize_t, distance: Py_ssize_t):
     """Try a neighbour in one history position, keeping only longer matches.
 
@@ -2014,8 +2215,10 @@ def _analogy_event(self, groups: double[::1], total: double, depth: Py_ssize_t, 
     self.an_events.append((prob, *effects, min(4, depth), *incoming, *outgoing))
 
 
+@cython.boundscheck(False)
+@cython.cdivision(True)
 def _apply_graft(self, weights: double[::1], factor: double[::1], first: Py_ssize_t,
-                 history: tuple, depth: Py_ssize_t, lex: dict):
+                 history: tuple, depth: Py_ssize_t, lex):
     """Apply the learned neighbour mixtures to pooled word probabilities.
 
     The alias redistribution preserves all within-name ratios. Output smoothing
@@ -2089,6 +2292,8 @@ def _apply_graft(self, weights: double[::1], factor: double[::1], first: Py_ssiz
             weights[i] *= final[alias] / original[alias]
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def _word_totals(self, weights: double[::1], factor: double[::1]):
     """Mass on repeated and new non-name words. Match repeats ignoring case."""
     if cython.compiled:
@@ -2109,6 +2314,8 @@ def _word_totals(self, weights: double[::1], factor: double[::1]):
     return repeat, new, peak
 
 
+@cython.boundscheck(False)
+@cython.cdivision(True)
 def _reliability(self, weights: double[::1], factor: double[::1], first: Py_ssize_t,
                  history, position, depth, phase, quoted, tail, rem):
     """Correct repeat odds, then calibrate the resulting word probabilities.
@@ -2188,7 +2395,8 @@ def _reliability(self, weights: double[::1], factor: double[::1], first: Py_ssiz
         if active:
             prob = v * factor[classes[j]] / total
             band = 15
-            if prob > 0.0:
+            # All smaller positive probabilities saturate at the final bin.
+            if prob >= 1.0 / 32768:
                 if cython.compiled:
                     band = -ilogb(prob) - 1
                 else:
@@ -2415,7 +2623,7 @@ def mix_bytes(self, run: dict, end: float, observed: Py_ssize_t):
     mass: float = 1.0
     depth = seen = width = 0.0
     suffix: bytes = self.suffix
-    chars: dict = self.chars
+    chars = self.chars
     for j in range(min(len(suffix), 8), -1, -1):
         row = chars.get(suffix[-j:] if j else b'')
         if row:
@@ -2676,52 +2884,24 @@ def fit_aodds(flat_arr, off_arr, first: Py_ssize_t, V: Py_ssize_t, quotes_toggle
 @cython.cdivision(True)
 def apply_odds(self, weights: double[::1], first: Py_ssize_t, speech: cython.bint,
                sentb: Py_ssize_t):
-    """Multiply every word weight by exp(beta . x) for the 36-row contextual token odds."""
-    if cython.compiled:
-        cython.declare(j=Py_ssize_t, w=Py_ssize_t, rep_i=Py_ssize_t, rep=double, s=double,
-                       r=Py_ssize_t, ao=double, adj=double, bin_=Py_ssize_t,
-                       b0=double, b1=double, b2=double, b3=double,
-                       c0=Py_ssize_t, c1=Py_ssize_t, pos=Py_ssize_t, Vw=Py_ssize_t,
-                       tag=Py_ssize_t, rw=double, si=Py_ssize_t)
+    """Apply the precomputed odds for the current position and sentence bin."""
     if not self.aodds_V:
         return
-    beta: double[::1] = self.odds_mix
-    b0, b1, b2, b3 = beta[0], beta[1], beta[2], beta[3]
-    if not (b0 or b1 or b2 or b3):
-        return
-    table: double[::1] = self.aodds_log
+    table: double[::1] = self.odds_scale
+    codes: cython.schar[::1] = self.odds_q
+    center: Py_ssize_t = 128 + 256 * speech
+    rep: Py_ssize_t
     seen: cython.int[::1] = self.seen
-    Vw = len(weights)
-    pos = self.position
-    c0, c1 = self.aodds_cuts[speech]
-    if pos < c0:
-        bin_ = 0
-    elif pos > c1:
-        bin_ = 2
-    else:
-        bin_ = 1
-    tag = self.tag
-    si = 1 if speech else 0
-    s = 1.0 if speech else 0.0
-    for j in range(Vw):
-        w = first + j
-        if w == tag:
-            continue
-        if seen[w] >= 0:
-            rep_i = 1
-            rep = 1.0
-        else:
-            rep_i = 0
-            rep = 0.0
-        r = ((rep_i * 3 + bin_) * 2 + si) * 3 + sentb
-        ao = table[r * Vw + j]
-        adj = b0 * ao + b1 * (ao * rep) + b2 * (ao * s) + b3 * (ao * rep * s)
-        if adj != 0.0:
-            if adj > 6.0:
-                adj = 6.0
-            elif adj < -6.0:
-                adj = -6.0
-            weights[j] *= exp(adj)
+    tag: Py_ssize_t = self.tag
+    size: Py_ssize_t = len(weights)
+    lo, hi = self.aodds_cuts[speech]
+    interval: Py_ssize_t = 0 if self.position < lo else 2 if self.position > hi else 1
+    start: Py_ssize_t = ((interval * 2 + speech) * 3 + sentb) * size
+    j: Py_ssize_t
+    for j in range(size):
+        if first + j != tag:
+            rep = 1 if seen[first + j] >= 0 else 0
+            weights[j] *= table[center + rep * 512 + codes[start + j + rep * 18 * size]]
 
 
 def _anchor_bins(pos, stop, para, quoted, wq, qpos, say, comma, kind, sents, quotes, pron, lead):

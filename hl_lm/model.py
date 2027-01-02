@@ -65,6 +65,7 @@ from ._runs import (
     COPY_TABLE_DIM,
     SPACE,
     UNK,
+    add_topic,
     byte_buffers,
     columns,
     copy_push,
@@ -73,6 +74,7 @@ from ._runs import (
     fit_doc_svd,
     fit_em_topics,
     index_rows,
+    load_counts,
     mix_bytes,
     next_run,
     run_mass,
@@ -80,7 +82,7 @@ from ._runs import (
     start_pool,
     update_spectral,
 )
-from ._tables import pack, pack_rows, unpack, unpack_rows
+from ._tables import PackedCues, pack, pack_rows
 from .interface import BaseHLLM
 
 RUNS = re.compile(rb'[A-Za-z]+|[^A-Za-z]+')
@@ -670,9 +672,9 @@ class HLLM(BaseHLLM):
             raise ValueError("Incompatible artifact. Run scripts/generate.py with --retrain.")
         model = cls()
         mixers, *meta, rows, packed, chars = pickle.loads(lzma.decompress(raw[len(FORMAT):]))
-        models = [(first, unpack(lex), unpack(cls), *rest) for first, lex, cls, *rest in packed]
-        tables = [unpack_rows(row) for row in rows]
-        model._install((*meta, tables, models, unpack(chars, bytes)), mixers)
+        models = [(first, load_counts(lex), load_counts(cls), *rest) for first, lex, cls, *rest in packed]
+        tables = [PackedCues(row) for row in rows]
+        model._install((*meta, tables, models, load_counts(chars, bytes)), mixers)
         return model
 
     def _install(self, state, mixers=None):
@@ -730,6 +732,9 @@ class HLLM(BaseHLLM):
                 b'"' in token, b'?' in token, b'!' in token, b"'" in token,
                 b'\n\n' in token,
             ))
+        self.separator_flags = bytearray(2)
+        for symbols in self.symbols[2:]:
+            self.separator_flags.append(sum(v << i for i, v in enumerate(symbols)))
         self.gap_burst, self.eos_len_lift, self.nl_sent_lift, g_bases = gap_aux
         self.base_nl, self.base_nnl, self.base_excl, self.base_quest, self.base_quote = g_bases
 
@@ -777,6 +782,16 @@ class HLLM(BaseHLLM):
             arr.frombytes(raw)
             self.aodds_log = array('d', (q / 20.0 for q in arr))
             self.aodds_V = len(self.aodds_log) // AODDS_ROWS
+            # Four fixed transforms of the same signed byte.
+            self.odds_q = arr
+            self.odds_scale = array('d')
+            b0, b1, b2, b3 = self.odds_mix
+            for rep in (0, 1):
+                for speech in (0, 1):
+                    for q in range(-128, 128):
+                        a = q / 20.0
+                        adj = b0 * a + b1 * (a * rep) + b2 * (a * speech) + b3 * (a * rep * speech)
+                        self.odds_scale.append(exp(max(-6.0, min(6.0, adj))))
         else:
             self.aodds_cuts = ((0, 0), (0, 0))
             self.aodds_log = array('d')
@@ -806,7 +821,8 @@ class HLLM(BaseHLLM):
                 v0_arr[j] = bv * v0_scale
             self.doc_v0 = v0_arr
             V_proj = array('d', [0.0]) * (V * R)
-            V_score = array('f', [0.0]) * (V * R)
+            tiled = ((V + 15) // 16) * 16
+            V_score = array('f', [0.0]) * (tiled * R)
             for r in range(R):
                 sc = v_scales[r]
                 roff = r * V
@@ -824,15 +840,17 @@ class HLLM(BaseHLLM):
                     nrm2 += val * val
                 inv = 1.0 / sqrt(nrm2 + tau2)
                 for r in range(R):
-                    V_score[off + r] = V_proj[off + r] * inv
+                    V_score[(j // 16 * R + r) * 16 + j % 16] = V_proj[off + r] * inv
             self.doc_V_proj = V_proj
             self.doc_V_score = V_score
+            self.doc_dots = array('d', [0.0]) * tiled
+            self.em_mixes = array('d', [0.0]) * tiled
 
             self.em_K = K
             self.em_log_pi = list(log_pi)
-            # Store transposed [V * K] float32 for L1-cache-contiguous access per word j!
+            # Story updates read one word. Projection reads whole rows across words.
             em_lr = array('d', [0.0]) * (V * K)
-            em_rat = array('f', [0.0]) * (V * K)
+            em_rat = array('f', [0.0]) * (tiled * K)
             inv_q = 6.0 / 127.0
             for k in range(K):
                 koff = k * V
@@ -842,12 +860,11 @@ class HLLM(BaseHLLM):
                         bv -= 256
                     val = bv * inv_q
                     em_lr[j * K + k] = val
-                    em_rat[j * K + k] = exp(val)
+                    em_rat[(j // 16 * K + k) * 16 + j % 16] = exp(val)
             self.em_log_ratio = em_lr
             self.em_ratios = em_rat
             self.doc_ug = array('d', [0.0]) * R
             self.doc_ul = array('d', [0.0]) * R
-            self.doc_ucomb = array('d', [0.0]) * R
             self.em_ps = array('d', [0.0]) * K
             self.em_act_k = array('i', [0]) * K
             self.em_act_p = array('d', [0.0]) * K
@@ -940,6 +957,7 @@ class HLLM(BaseHLLM):
 
     def reset(self):
         """Every story starts with an empty cache and the same prior over channels."""
+        self.projected_at = -1
         self.history = START
         self.past = (BOS,) * 40
         self.quoted = False
@@ -1204,9 +1222,7 @@ class HLLM(BaseHLLM):
             literal = self.ids.get(self.prefix, UNK)
             # Topic rows are specific to spellings, even when names share a prior.
             if literal and self.seen[literal] < 0:
-                for t, v in self.topics[literal]:
-                    self.topic[t] += v
-                    self.peaks[t] = max(self.peaks[t], v)
+                add_topic(self, literal)
             if w in self.names:
                 for t in self.mentions:
                     self.mentions[t] *= 0.9
