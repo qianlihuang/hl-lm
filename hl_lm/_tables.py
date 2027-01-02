@@ -23,6 +23,9 @@ def _numbers(stream):
 
 def pack(table):
     """Write suffixes before their extensions and separate columns for LZMA."""
+    if hasattr(table, "packed"):
+        return table.packed
+
     @lru_cache(maxsize=16)
     def ranks(h):
         return {w: i for i, w in enumerate(table.get(h, ()))}
@@ -93,6 +96,8 @@ def unpack(columns, key_type=tuple):
 
 def pack_rows(rows):
     """Delta-code sorted word IDs in sparse rows without a suffix hierarchy."""
+    if isinstance(rows, PackedCues):
+        return rows.columns
     keys = []
     sizes, labels, counts = bytearray(), bytearray(), bytearray()
     for key, row in rows.items():
@@ -106,15 +111,22 @@ def pack_rows(rows):
     return keys, sizes, labels, counts
 
 
+class PackedCues:
+    """Decode once per row while installing lifts. Keep only packed counts."""
+    def __init__(self, columns):
+        self.columns = columns
+
+    def items(self):
+        keys, *streams = self.columns
+        sizes, labels, counts = map(_numbers, streams)
+        for key in keys:
+            row = {}
+            w = 0
+            for _ in range(next(sizes)):
+                w += next(labels)
+                row[w] = next(counts)
+            yield key, row
+
+
 def unpack_rows(columns):
-    keys, *streams = columns
-    sizes, labels, counts = map(_numbers, streams)
-    rows = {}
-    for key in keys:
-        row = {}
-        w = 0
-        for _ in range(next(sizes)):
-            w += next(labels)
-            row[w] = next(counts)
-        rows[key] = row
-    return rows
+    return dict(PackedCues(columns).items())

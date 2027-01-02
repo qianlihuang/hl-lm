@@ -14,13 +14,17 @@ the coefficients are fixed and only causal within-story state changes.
 from __future__ import annotations
 
 from array import array
+from bisect import bisect_right
 from collections import defaultdict
+
+from ._layout import ANCHOR_NVALS, CLASS_ANCHORS
 
 try:
     import cython
 except ImportError:
     class cython:
         compiled = False
+        cclass = staticmethod(lambda cls: cls)
 
         @staticmethod
         def boundscheck(_flag):
@@ -35,12 +39,103 @@ except ImportError:
             return lambda fn: fn
 
 if cython.compiled:
-    from cython import double, Py_ssize_t
-    from cython.cimports.libc.math import cos, exp, fabs, log, log1p, pow, sqrt
+    from cython import Py_ssize_t, double
+    from cython.cimports.libc.math import cos, exp, fabs, ilogb, log, log1p, pow, sqrt
 else:
-    from math import cos, exp, fabs, log, log1p, pow, sqrt
+    from math import cos, exp, fabs, frexp, log, log1p, pow, sqrt
 
 UNK, BOS, SPACE = range(3)
+COPY_K = 8
+COPY_CAP = 32
+COPY_SLOTS = 2
+COPY_M_BINS = 4
+COPY_SUPPORT_BINS = 4
+COPY_LEX_BINS = 2
+COPY_SEP_BINS = 2
+COPY_CTX_BINS = 4  # (awaiting x quoted) prefix context from the discourse slot
+COPY_BUCKETS = (COPY_M_BINS * COPY_SUPPORT_BINS * COPY_LEX_BINS
+                * COPY_SEP_BINS * COPY_CTX_BINS)
+COPY_PARENTS = COPY_M_BINS * 2 * COPY_SEP_BINS
+COPY_TABLE_DIM = COPY_BUCKETS * COPY_SLOTS
+
+
+def copy_bucket_of(m, support, lex_len, sep_match, ctx):
+    """Index by suffix length, competing continuations, lexical depth and boundary."""
+    b = (min(m, COPY_M_BINS) - 1) * COPY_SUPPORT_BINS + support
+    b = b * COPY_LEX_BINS + int(lex_len >= 2)
+    b = b * COPY_SEP_BINS + int(sep_match)
+    return b * COPY_CTX_BINS + ctx
+
+
+def copy_parent_of(bucket):
+    b = bucket // COPY_CTX_BINS
+    sep = b % COPY_SEP_BINS
+    b //= COPY_SEP_BINS * COPY_LEX_BINS
+    length, support = divmod(b, COPY_SUPPORT_BINS)
+    return (length * 2 + int(support == 3)) * COPY_SEP_BINS + sep
+
+
+def copy_mask_of(bucket):
+    b = bucket // (COPY_CTX_BINS * COPY_SEP_BINS * COPY_LEX_BINS)
+    return 3 if b % COPY_SUPPORT_BINS == 3 else 1
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def copy_mix(self, starts: list, weights: double[::1], factor: double[::1],
+             recent: list, total: double, bucket: Py_ssize_t, cands: list):
+    """Additive phrase-copy mixture p' = (1 - g) p + sum_c w[b][slot] share_c.
+
+    Weights and factors are updated consistently with the first-byte marginals so
+    the cached word-channel mass in model.following stays exactly aligned.
+    """
+    if cython.compiled:
+        cython.declare(table=double[::1], g=double, keep=double, i=Py_ssize_t,
+                       c=Py_ssize_t, slot=Py_ssize_t, share=double, raw=bytes,
+                       mass=double, wid=Py_ssize_t, first=Py_ssize_t, base=double,
+                       vocab=Py_ssize_t)
+    if total <= 0.0:
+        return recent
+    table: double[::1] = self.copy_table
+    g = 0.0
+    for slot, share, raw in cands:
+        if not raw:
+            raise ValueError("empty copy candidate")
+        g += table[bucket * COPY_SLOTS + slot] * share
+    if g <= 1e-12:
+        return recent
+    correction: double = 1.0
+    if g > 0.999:
+        correction = 0.999 / g
+        g = 0.999
+    keep = 1.0 - g
+    for c in range(len(factor)):
+        factor[c] *= keep
+    scaled = []
+    for raw, mass in recent:
+        scaled.append((raw, mass * keep))
+    for i in range(256):
+        starts[i] *= keep
+    first = self.models[0][0]
+    ids: dict = self.ids
+    groups: list = self.groups
+    vocab = first + len(weights)
+    for slot, share, raw in cands:
+        mass = table[bucket * COPY_SLOTS + slot] * share * total * correction
+        if mass <= 0.0:
+            continue
+        wid_v = ids.get(raw)
+        if wid_v is not None and first <= wid_v < vocab:
+            wid = wid_v
+            base = factor[groups[wid]]
+            if base > 0.0:
+                weights[wid - first] += mass / base
+            else:
+                scaled.append((raw, mass))
+        else:
+            scaled.append((raw, mass))
+        starts[raw[0]] += mass
+    return scaled
 
 
 def _buffer(size, value=0.0):
@@ -56,12 +151,335 @@ def byte_buffers():
 
 
 # ---------------------------------------------------------------------------
+# Entity status + discourse slot anchor counting and name-status fitting
+# ---------------------------------------------------------------------------
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+def collect_entity_slot(flat, offsets, first_word: Py_ssize_t, slot_classes: Py_ssize_t,
+                        tok_cls, symbols, q_odd,
+                        name_idx, n_names: Py_ssize_t, p_static,
+                        anchor_offsets, n_anchors: Py_ssize_t,
+                        counts_flat, class_counts, events):
+    """Scan token sequences once: slot-anchor class counts and name-status events."""
+    if cython.compiled:
+        cython.declare(s=Py_ssize_t, pos=Py_ssize_t, end=Py_ssize_t, t=Py_ssize_t,
+                       wc=Py_ssize_t, k=Py_ssize_t, a=Py_ssize_t, j=Py_ssize_t, idx=Py_ssize_t,
+                       h1=Py_ssize_t, cur=Py_ssize_t, prev_op=Py_ssize_t, second=Py_ssize_t,
+                       last_prev=Py_ssize_t, after_comma=Py_ssize_t,
+                       first_quote=Py_ssize_t, para=Py_ssize_t,
+                       awaiting=cython.int, comma_pending=cython.int, quote_pending=cython.int,
+                       second_pending=cython.int, para_pending=cython.int, age=Py_ssize_t,
+                       sent_in_para=Py_ssize_t, para_index=Py_ssize_t, quote_was=cython.int,
+                       quote=cython.int, hero=Py_ssize_t, rank=Py_ssize_t, st=Py_ssize_t,
+                       nrec=Py_ssize_t, foll=Py_ssize_t, word=cython.bint,
+                       found=Py_ssize_t, touched_n=Py_ssize_t, recent_n=Py_ssize_t,
+                       rank_v=Py_ssize_t,
+                       S=double, mv=double, invS=double, sf=double, q_after=cython.int,
+                       vals=cython.long[12], P=double[6], Rv=double[6])
+    else:
+        vals = [0] * 12
+        P = [0.0] * 6
+        Rv = [0.0] * 6
+    flat_a: cython.int[::1] = flat
+    off_a: cython.int[::1] = offsets
+    tok_a: cython.int[::1] = tok_cls
+    sym: cython.uchar[::1] = symbols
+    qodd_a: cython.uchar[::1] = q_odd
+    nidx_a: cython.int[::1] = name_idx
+    pst_a: cython.double[::1] = p_static
+    aoff_a: cython.int[::1] = anchor_offsets
+    cnt_a: cython.longlong[::1] = counts_flat
+    cc_a: cython.longlong[::1] = class_counts
+    mval_a = array('d', [0.0]) * n_names
+    mval: double[::1] = mval_a
+    none_v: Py_ssize_t = slot_classes + 4
+    for s in range(len(off_a) - 1):
+        h1 = cur = prev_op = second = last_prev = 0
+        after_comma = first_quote = para = 0
+        awaiting = para_pending = 1
+        comma_pending = quote_pending = second_pending = 0
+        age = sent_in_para = para_index = quote_was = quote = 0
+        hero = -1
+        touched = []
+        recent = []
+        followed = {}
+        pos = off_a[s]
+        end = off_a[s + 1]
+        while pos < end:
+            t = flat_a[pos]
+            pos += 1
+            word = t >= first_word or t == 0
+            if word:
+                wc = tok_a[t] if t >= first_word else -1
+                q_after = quote
+                if wc >= 0:
+                    aq: Py_ssize_t = (2 if awaiting else 0) + quote
+                    ageraw: Py_ssize_t = 0 if awaiting else age
+                    ageb: Py_ssize_t = ageraw // 2
+                    if ageb > 5:
+                        ageb = 5
+                    vals[0] = aq
+                    vals[1] = ageb
+                    vals[2] = tok_a[cur] if cur else none_v
+                    vals[3] = tok_a[prev_op] if prev_op else none_v
+                    vals[4] = tok_a[second] if second else none_v
+                    vals[5] = tok_a[last_prev] if last_prev else none_v
+                    vals[6] = tok_a[after_comma] if after_comma else none_v
+                    vals[7] = tok_a[first_quote] if first_quote else none_v
+                    vals[8] = tok_a[para] if para else none_v
+                    foll = followed.get(h1, 0) if h1 else 0
+                    vals[9] = tok_a[foll] if foll else none_v
+                    sp: Py_ssize_t = sent_in_para
+                    if sp > 3:
+                        sp = 3
+                    pi: Py_ssize_t = para_index
+                    if pi > 3:
+                        pi = 3
+                    vals[10] = (sp * 4 + pi) * 2 + (1 if awaiting else 0)
+                    nrec = len(recent)
+                    if nrec > 4:
+                        nrec = 4
+                    vals[11] = nrec
+                    for a in range(n_anchors):
+                        cnt_a[aoff_a[a] + vals[a] * slot_classes + wc] += 1
+                    cc_a[wc] += 1
+                k = nidx_a[t]
+                ageraw = 0 if awaiting else age
+                if k >= 0 and n_names > 0:
+                    S = 0.0
+                    touched_n = len(touched)
+                    for j in range(touched_n):
+                        S += mval[touched[j]]
+                    for st in range(6):
+                        P[st] = 0.0
+                        Rv[st] = 0.0
+                    recent_n = len(recent)
+                    for j in range(touched_n):
+                        idx = touched[j]
+                        rank = 2
+                        for rank_v in range(recent_n):
+                            if recent[rank_v] == idx:
+                                rank = rank_v if rank_v < 2 else 2
+                                break
+                        st = rank + (3 if idx == hero else 0)
+                        Rv[st] += mval[idx] / S if S > 0 else 0.0
+                        P[st] += pst_a[idx]
+                    ts_v: Py_ssize_t = -1
+                    sf = 0.0
+                    mv = mval[k]
+                    if mv > 0.0:
+                        rank = 2
+                        for rank_v in range(recent_n):
+                            if recent[rank_v] == k:
+                                rank = rank_v if rank_v < 2 else 2
+                                break
+                        ts_v = rank + (3 if k == hero else 0)
+                        sf = mv / S if S > 0 else 0.0
+                    ctx: Py_ssize_t = (awaiting * 2 + quote) * 3 + (0 if ageraw == 0 else 1 if ageraw <= 2 else 2)
+                    events.append(float(ctx))
+                    events.append(float(ts_v))
+                    events.append(pst_a[k])
+                    events.append(sf)
+                    for st in range(6):
+                        events.append(P[st])
+                    for st in range(6):
+                        events.append(Rv[st])
+                # push word token
+                if h1:
+                    followed[h1] = t
+                if quote and not quote_was:
+                    quote_pending = 1
+                elif quote_pending:
+                    first_quote = t
+                    quote_pending = 0
+                quote_was = quote
+                if comma_pending:
+                    after_comma = t
+                    comma_pending = 0
+                if second_pending:
+                    second = t
+                    second_pending = 0
+                if awaiting:
+                    prev_op = cur
+                    cur = t
+                    awaiting = 0
+                    age = 0
+                    second = 0
+                    second_pending = 1
+                    after_comma = 0
+                    sent_in_para += 1
+                    if sent_in_para > 3:
+                        sent_in_para = 3
+                    if para_pending:
+                        para = t
+                        para_pending = 0
+                else:
+                    age += 1
+                h1 = t
+                if k >= 0:
+                    for j in range(touched_n):
+                        mval[touched[j]] *= 0.9
+                    if mval[k] == 0.0:
+                        touched.append(k)
+                    mval[k] += 1.0
+                    found = -1
+                    recent_n = len(recent)
+                    for rank_v in range(recent_n):
+                        if recent[rank_v] == k:
+                            found = rank_v
+                            break
+                    if found >= 0:
+                        del recent[found]
+                    recent.insert(0, k)
+                    if len(recent) > 12:
+                        recent.pop()
+                    if hero < 0:
+                        hero = k
+            else:
+                q_after = quote ^ qodd_a[pos - 1]
+                if t != 2:
+                    if h1:
+                        followed[h1] = t
+                    if q_after and not quote_was:
+                        quote_pending = 1
+                    quote_was = q_after
+                    if comma_pending:
+                        after_comma = t
+                        comma_pending = 0
+                    if sym[t] & 2:
+                        comma_pending = 1
+                    age += 1
+                    if sym[t] & 1:
+                        awaiting = 1
+                        last_prev = h1
+                    if sym[t] & 4:
+                        para_pending = 1
+                        sent_in_para = 0
+                        para_index += 1
+                        if para_index > 3:
+                            para_index = 3
+                    h1 = t
+                else:
+                    quote_was = q_after
+                quote = q_after
+        for j in range(len(touched)):
+            mval[touched[j]] = 0.0
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+def fit_name_table(events, n_events: Py_ssize_t, ctx_count: Py_ssize_t = 12,
+                   statuses: Py_ssize_t = 6, iters: Py_ssize_t = 100,
+                   ridge: double = 1.0, shrink: double = 2.0, lr: double = 0.4):
+    """Fit regularized log-odds multipliers and prior-fraction shifts for name statuses."""
+    if cython.compiled:
+        cython.declare(e=Py_ssize_t, off=Py_ssize_t, ctx=Py_ssize_t, ts=Py_ssize_t,
+                       s=Py_ssize_t, it=Py_ssize_t, i=Py_ssize_t,
+                       p_st=double, sf=double, p0=double, A=double, B=double, Z=double,
+                       sumP=double, sumWP=double, sumWR=double, W=double, em=double,
+                       Wt=double, sc=double, dsc=double, grad=double, hess=double,
+                       mean=double, val=double, dv=double,
+                       Wb=double[6], Pb=double[6], Rb=double[6])
+    else:
+        Wb = [0.0] * 6
+        Pb = [0.0] * 6
+        Rb = [0.0] * 6
+    ev: double[::1] = events
+    theta_a = array('d', [0.0]) * (ctx_count * statuses)
+    delta_a = array('d', [0.0]) * ctx_count
+    theta: double[::1] = theta_a
+    delta: double[::1] = delta_a
+    if n_events <= 0:
+        return [0.0] * (ctx_count * statuses), [0.0] * ctx_count
+    obs_a = array('d', [0.0]) * (ctx_count * statuses)
+    exp_a = array('d', [0.0]) * (ctx_count * statuses)
+    otot_a = array('d', [0.0]) * ctx_count
+    gd_a = array('d', [0.0]) * ctx_count
+    obs: double[::1] = obs_a
+    exps: double[::1] = exp_a
+    otot: double[::1] = otot_a
+    gd: double[::1] = gd_a
+    logit005: double = -2.9444389791664403
+    for it in range(iters):
+        for i in range(ctx_count * statuses):
+            obs[i] = 0.0
+            exps[i] = 0.0
+        for i in range(ctx_count):
+            otot[i] = 0.0
+            gd[i] = 0.0
+        for e in range(n_events):
+            off = e * 16
+            ctx = int(ev[off])
+            ts = int(ev[off + 1])
+            p_st = ev[off + 2]
+            sf = ev[off + 3]
+            p0 = 1.0 / (1.0 + exp(-(logit005 + delta[ctx])))
+            sumP = 0.0
+            sumWP = 0.0
+            sumWR = 0.0
+            for s in range(statuses):
+                Pb[s] = ev[off + 4 + s]
+                Rb[s] = ev[off + 10 + s]
+                Wb[s] = exp(theta[ctx * statuses + s])
+                sumP += Pb[s]
+                sumWP += Wb[s] * Pb[s]
+                sumWR += Wb[s] * Rb[s]
+            A = (1.0 - sumP) + sumWP
+            B = sumWR
+            Z = p0 * A + (1.0 - p0) * B
+            if Z <= 1e-30:
+                continue
+            for s in range(statuses):
+                em = p0 * Wb[s] * Pb[s] + (1.0 - p0) * Wb[s] * Rb[s]
+                exps[ctx * statuses + s] += em / Z
+            if ts >= 0:
+                obs[ctx * statuses + ts] += 1.0
+                otot[ctx] += 1.0
+                Wt = Wb[ts]
+                sc = Wt * (p0 * p_st + (1.0 - p0) * sf)
+                dsc = Wt * p0 * (1.0 - p0) * (p_st - sf)
+            else:
+                sc = p0 * p_st
+                dsc = p0 * (1.0 - p0) * p_st
+            if sc < 1e-30:
+                sc = 1e-30
+            gd[ctx] += dsc / sc - p0 * (1.0 - p0) * (A - B) / Z
+        for s in range(statuses):
+            mean = 0.0
+            for ctx in range(ctx_count):
+                mean += theta[ctx * statuses + s]
+            mean /= ctx_count
+            for ctx in range(ctx_count):
+                grad = obs[ctx * statuses + s] - exps[ctx * statuses + s] - ridge * theta[ctx * statuses + s]
+                hess = exps[ctx * statuses + s] + ridge + 1e-9
+                if ctx_count > 1 and shrink > 0.0:
+                    grad -= shrink * (theta[ctx * statuses + s] - mean)
+                    hess += shrink
+                val = theta[ctx * statuses + s] + lr * grad / hess
+                if val > 3.0:
+                    val = 3.0
+                elif val < -3.0:
+                    val = -3.0
+                theta[ctx * statuses + s] = val
+        for ctx in range(ctx_count):
+            dv = delta[ctx] + lr * gd[ctx] / ((otot[ctx] if otot[ctx] > 1.0 else 1.0) + 2.0)
+            if dv > 4.0:
+                dv = 4.0
+            elif dv < -4.0:
+                dv = -4.0
+            delta[ctx] = dv
+    return [theta_a[i] for i in range(ctx_count * statuses)], [delta_a[i] for i in range(ctx_count)]
+
+
+# ---------------------------------------------------------------------------
 # Exact L2-regularized Newton-Raphson (IRLS) solver for paired logistic fit
 # ---------------------------------------------------------------------------
 @cython.boundscheck(False)
 @cython.wraparound(False)
 @cython.cdivision(True)
-def solve_logistic(contrasts: list, n: Py_ssize_t, ridge: double = 60.0):
+def solve_logistic(contrasts: list, n: Py_ssize_t, ridge: double = 60.0, offsets=None):
     """Fit beta minimizing sum log(1 + exp(-beta · x_i)) + 0.5 * ridge * ||beta||^2."""
     if cython.compiled:
         cython.declare(m=Py_ssize_t, i=Py_ssize_t, j=Py_ssize_t, k=Py_ssize_t,
@@ -89,7 +507,7 @@ def solve_logistic(contrasts: list, n: Py_ssize_t, ridge: double = 60.0):
             h[off + i] = ridge
         for k in range(m):
             off = k * n
-            score = 0.0
+            score = 0.0 if offsets is None else offsets[k]
             for i in range(n):
                 score += coef[i] * flat[off + i]
             if score > 50.0:
@@ -472,6 +890,180 @@ def fit_em_topics(n_docs: Py_ssize_t, vocab: Py_ssize_t, K: Py_ssize_t, iters: P
     return log_pi, bytes(lr_q)
 
 
+def copy_push(self, word: bytes):
+    """Update the per-story longest-suffix phrase copy index with a committed word.
+
+    Adapted from BeIanChang/heuristic-lm's copy_rich2 (MIT): follow the previous
+    occurrence chain of the current word for at most COPY_CAP earlier positions and
+    compare up to COPY_K case-folded words backward. Candidates are the tokens that
+    followed occurrences with the longest suffix match: slot 0 is the most recent
+    occurrence's continuation, slot 1 aggregates other continuations by count.
+    """
+    if cython.compiled:
+        cython.declare(lid=Py_ssize_t, n=Py_ssize_t, j=Py_ssize_t, d=Py_ssize_t,
+                       best=Py_ssize_t, idx=Py_ssize_t, pos=Py_ssize_t, total=Py_ssize_t,
+                       n_other=Py_ssize_t, cnt=Py_ssize_t, share=double)
+    low = word.lower()
+    ids: dict = self.copy_index
+    lid_v = ids.get(low)
+    if lid_v is None:
+        lid = len(self.copy_last)
+        ids[low] = lid
+        self.copy_last.append(-1)
+    else:
+        lid = lid_v
+    hist: list = self.copy_hist
+    prev: list = self.copy_prev
+    raw: list = self.copy_raw
+    n = len(hist)
+    j = self.copy_last[lid]
+    found_j: list = []
+    found_d: list = []
+    best = 0
+    while j >= 0 and len(found_j) < COPY_CAP:
+        d = 1
+        while d < COPY_K and d <= j and hist[j - d] == hist[n - d]:
+            d += 1
+        found_j.append(j)
+        found_d.append(d)
+        if d > best:
+            best = d
+        j = prev[j]
+    prev.append(self.copy_last[lid])
+    hist.append(lid)
+    self.copy_last[lid] = n
+    raw.append(word)
+    self.copy_sep.append(self.copy_last_sep)
+    if best <= 0:
+        self.copy_ctx = None
+        return
+    slot0 = b''
+    sep0 = b''
+    others: dict = {}
+    total = 0
+    n_other = 0
+    for idx in range(len(found_j)):
+        if found_d[idx] != best:
+            continue
+        pos = found_j[idx]
+        tok = raw[pos + 1]
+        sep = self.copy_sep[pos + 1]
+        total += 1
+        if total == 1:
+            slot0 = tok
+            sep0 = sep
+        elif tok != slot0:
+            rec = others.get(tok)
+            if rec is None:
+                rec = {}
+                others[tok] = rec
+            rec[sep] = rec.get(sep, 0) + 1
+            n_other += 1
+    cands: list = [(0, 1.0, slot0)]
+    for tok, rec in others.items():
+        cnt = 0
+        for v in rec.values():
+            cnt += v
+        cands.append((1, cnt / float(n_other), tok))
+    support = 3 if n_other else (total if total < 3 else 3) - 1
+    self.copy_ctx = (best, support, cands, sep0, others)
+
+
+def copy_predict(self, starts: list, weights: double[::1], factor: double[::1],
+                 recent: list, first: Py_ssize_t, lex_len: Py_ssize_t,
+                 target: Py_ssize_t, slot):
+    """Apply the calibrated copy mixture at a word boundary and stage calibration rows."""
+    if cython.compiled:
+        cython.declare(total=double, bucket=Py_ssize_t, slot_ctx=Py_ssize_t)
+    self.copy_pending = None
+    ctx = self.copy_ctx
+    if ctx is None:
+        return recent
+    total = sum(starts)
+    if total <= 0.0:
+        return recent
+    sep0 = ctx[3]
+    sep_match = bool(sep0 == self.prefix)
+    slot_ctx = slot.context
+    bucket = copy_bucket_of(ctx[0], ctx[1], lex_len, sep_match, slot_ctx)
+    if self.copy_active:
+        recent = copy_mix(self, starts, weights, factor, recent, total, bucket, ctx[2])
+    if self.copy_fit is not None and target == 0:
+        self.copy_pending = (bucket, ctx[2], weights, factor, recent, total, first)
+    return recent
+
+
+def copy_features(self, first: Py_ssize_t, share: double[::1], strength: double[::1],
+                  speech: cython.bint, lex_len: Py_ssize_t):
+    """Per-candidate copy features for the word mixer, stored for collect_word."""
+    if cython.compiled:
+        cython.declare(w=Py_ssize_t, slot=Py_ssize_t, m=Py_ssize_t, support=Py_ssize_t,
+                       c0=double, c1=double, ca=double, multi=double, n=double,
+                       raw=bytes)
+    self.copy_feat = {}
+    ctx = self.copy_ctx
+    if ctx is None:
+        return
+    m, support, cands, sep0, seps1 = ctx
+    cur_sep = self.prefix
+    ids: dict = self.ids
+    maps: dict = {}
+    for slot, sh, raw in cands:
+        w = ids.get(raw, -1)
+        if w < first:
+            continue
+        w = self.alias[w]
+        if slot == 0:
+            sm = 1.0 if sep0 == cur_sep else 0.0
+        else:
+            rec = seps1.get(raw)
+            if rec is None:
+                sm = 0.0
+            else:
+                tot = 0
+                hit = 0
+                for sep, cnt in rec.items():
+                    tot += cnt
+                    if sep == cur_sep:
+                        hit += cnt
+                sm = hit / float(tot) if tot else 0.0
+        pair = maps.get(w)
+        if pair is None:
+            pair = [0.0, 0.0, 0.0, 0.0]
+            maps[w] = pair
+        pair[slot] += sh
+        pair[2 + slot] += sh * sm
+    if not maps:
+        return
+    multi = 1.0 if support == 3 else 0.0
+    deep = 1.0 if lex_len >= 2 else 0.0
+    count: dict = self.count
+    feats: dict = {}
+    for w, vals in maps.items():
+        c0 = vals[0]
+        c1 = vals[1]
+        sm0 = vals[2]
+        sm1 = vals[3]
+        ca = c0 + c1
+        sc = sm0 + sm1
+        nc = ca - sc
+        n = count.get(w, 0)
+        ln = log1p(n)
+        feats[w] = (
+            c0, c1, ca * m, ca * (1.0 if m >= 2 else 0.0),
+            ca * (1.0 if m >= 3 else 0.0),
+            c0 * multi, c0 * support,
+            ca * share[w], ca * strength[w],
+            ca * speech, c0 * speech,
+            ca * ln, c0 * ln,
+            ca * deep, c0 * deep,
+            sm0, sm1, nc,
+            sc * m, nc * m,
+            sc * share[w], nc * share[w],
+        )
+    self.copy_feat = feats
+
+
 def columns(bases, pairs, uni, first, slopes):
     """Keep list iteration for Python. Native loops can instead scan contiguous buffers."""
     priors = [bases]
@@ -487,10 +1079,172 @@ def columns(bases, pairs, uni, first, slopes):
     return bases, (array('i', letters), array('i', classes)), rates
 
 
+def _decode(stream: cython.uchar[::1]):
+    """Read one column of unsigned variable-length integers in bulk."""
+    values: cython.uint[::1] = array('I', [0]) * len(stream)
+    i: Py_ssize_t
+    n: Py_ssize_t = 0
+    shift: cython.uint = 0
+    digit: cython.uint
+    for i in range(len(stream)):
+        if shift > 28 or (shift == 28 and stream[i] >= 16):
+            raise ValueError("Count exceeds 32 bits")
+        digit = stream[i] & 127
+        values[n] |= digit << shift
+        if stream[i] < 128:
+            n += 1
+            shift = 0
+        else:
+            shift += 7
+    if shift:
+        raise ValueError("Truncated count")
+    return values[:n]
+
+
+@cython.cclass
+class FrozenCounts:
+    """Index the existing sorted suffix columns without building a dict per row.
+
+    Use open addressing with full keys. Slots point into an integer array.
+    Each entry is the key length, reversed key, row size and label/count pairs.
+    The retained packed columns allow exact reserialization after load.
+    """
+    data: cython.uint[::1]
+    slots: cython.uint[::1]
+    _packed: object
+    rows: dict
+
+    @property
+    def packed(self):
+        return self._packed
+
+    @property
+    def hot(self):
+        return self.rows
+
+    def __init__(self, columns, key_type):
+        self._packed = columns
+        self.rows = {}
+        heads: cython.uchar[::1] = columns[0]
+        steps: cython.uint[::1] = _decode(columns[1])
+        tails: cython.uint[::1] = _decode(columns[2])
+        sizes: cython.uint[::1] = _decode(columns[3])
+        labels: cython.uint[::1] = _decode(columns[4])
+        counts: cython.uint[::1] = _decode(columns[5])
+        cap: Py_ssize_t = 1 + 2 * (len(heads) + len(counts))
+        i: Py_ssize_t
+        for i in range(len(heads)):
+            cap += (heads[i] >> 4) + (heads[i] & 15)
+        if cap > 0xffffffff or len(sizes) != len(heads) or len(counts) != len(labels):
+            raise ValueError("Invalid count table dimensions")
+        self.data = array('I', [0]) * cap
+        self.slots = array('I', [0]) * (1 << (3 * len(heads) // 2).bit_length())
+        data: cython.uint[::1] = self.data
+        slots: cython.uint[::1] = self.slots
+        mask: Py_ssize_t = len(slots) - 1
+        path: cython.uint[::1] = array('I', [0]) * 9
+        if cython.compiled:
+            cython.declare(j=Py_ssize_t, n=Py_ssize_t, common=Py_ssize_t,
+                           prev=Py_ssize_t, pos=Py_ssize_t, step=Py_ssize_t,
+                           tail=Py_ssize_t, pair=Py_ssize_t, parent=Py_ssize_t,
+                           last=Py_ssize_t, code=Py_ssize_t, w=Py_ssize_t, slot=Py_ssize_t)
+        pos, prev, step, tail, pair = 1, 0, 0, 0, 0
+        prefix = [0] * 8
+        for i in range(len(heads)):
+            common = heads[i] >> 4
+            n = common + (heads[i] & 15)
+            if n > 8 or common > data[prev] or (common == n and n > 0):
+                raise ValueError("Bad count key")
+            data[pos] = n
+            for j in range(common):
+                data[pos + 1 + j] = data[prev + 1 + j]
+            if n:
+                data[pos + 1 + common] = steps[step]
+                step += 1
+                if common < data[prev]:
+                    data[pos + 1 + common] += data[prev + 1 + common]
+                for j in range(common + 1, n):
+                    path[j] = 0
+                    data[pos + 1 + j] = tails[tail]
+                    tail += 1
+            for j in range(common, n):
+                prefix[7 - j] = data[pos + 1 + j]
+            key = key_type(prefix[8 - n:])
+            slot = hash(key) & mask
+            while slots[slot]:
+                slot = (slot + 1) & mask
+            slots[slot] = pos
+            prev = pos
+            pos += n + 1
+            parent = path[n - 1] if n else 0
+            path[n] = pos
+            data[pos] = sizes[i]
+            pos += 1
+            last = 0
+            for j in range(sizes[i]):
+                code = labels[pair]
+                if code < data[parent]:
+                    last += code
+                    if last >= data[parent]:
+                        raise ValueError("Bad parent rank")
+                    w = data[parent + 1 + 2 * last]
+                else:
+                    w = code - data[parent]
+                data[pos] = w
+                data[pos + 1] = counts[pair]
+                pair += 1
+                pos += 2
+            # Wide rows feed index_rows. Retain the short keys on the hot path.
+            if sizes[i] >= 32 or n <= 1:
+                self.rows[key] = self.get(key)
+        if pos != cap or pair != len(labels) or step != len(steps) or tail != len(tails):
+            raise ValueError("Unexpected count table length")
+
+    @cython.boundscheck(False)
+    @cython.wraparound(False)
+    def get(self, key, default=None):
+        row: dict = self.rows.get(key)
+        if row is not None:
+            return row
+        slots: cython.uint[::1] = self.slots
+        data: cython.uint[::1] = self.data
+        mask: Py_ssize_t = len(slots) - 1
+        i: Py_ssize_t = hash(key) & mask
+        n: Py_ssize_t = len(key)
+        start: Py_ssize_t
+        j: Py_ssize_t
+        value: cython.uint
+        while slots[i]:
+            start = slots[i]
+            if data[start] == n:
+                for j in range(n):
+                    value = key[n - 1 - j]
+                    if value != data[start + 1 + j]:
+                        break
+                else:
+                    start += n + 1
+                    row = {}
+                    for j in range(start + 1, start + 1 + 2 * data[start], 2):
+                        row[data[j]] = data[j + 1]
+                    return row
+            i = (i + 1) & mask
+        return default
+
+
+def load_counts(columns, key_type=tuple):
+    """Expand directly into flat rows on the compiled inference path."""
+    if cython.compiled:
+        return FrozenCounts(columns, key_type)
+    from ._tables import unpack
+    return unpack(columns, key_type)
+
+
 def index_rows(table):
     """Index wide rows in columns. Small rows stay in the dictionary."""
     index = {}
     if cython.compiled:
+        if isinstance(table, FrozenCounts):
+            table = table.hot
         for h, row in table.items():
             if len(row) >= 32:
                 reserved = 0.0
@@ -503,7 +1257,7 @@ def index_rows(table):
     return index
 
 
-def _backoff(table: dict, history: tuple, size, index: dict, depth: cython.uchar[::1] = None):
+def _backoff(table, history: tuple, size, index: dict, depth: cython.uchar[::1] = None):
     """Interpolate discounted counts, leaving residual mass for the unigram prior."""
     if cython.compiled:
         cython.declare(extra=double[::1], w=Py_ssize_t, count=cython.long,
@@ -545,22 +1299,49 @@ def _backoff(table: dict, history: tuple, size, index: dict, depth: cython.uchar
     return extra, mass, longest, order
 
 
+def add_topic(self, literal: Py_ssize_t):
+    """Visit one word's document cues at its first literal mention."""
+    indices: cython.int[::1] = self.topics[literal][0]
+    values: double[::1] = self.topics[literal][1]
+    sums: double[::1] = self.topic
+    peaks: double[::1] = self.peaks
+    j: Py_ssize_t
+    w: Py_ssize_t
+    for j in range(len(indices)):
+        w = indices[j]
+        sums[w] += values[j]
+        peaks[w] = max(peaks[w], values[j])
+
+
 def cue_rows(table, raw, size, document=False):
     """Index sparse, signed association scores by the earlier token."""
-    rows = [[] for _ in range(size)]
-    for (u, total), counts in table.items():
-        rows[u] = [(w, log((n + 0.2) / (total * raw[w] + 0.2))) for w, n in counts.items()]
-    if document or not cython.compiled:
+    if document:
+        rows = [(array("i"), array("d"))] * size
+        for (u, total), counts in table.items():
+            rows[u] = (array('i', counts.keys()), array('d', (
+                log((n + 0.2) / (total * raw[w] + 0.2)) for w, n in counts.items())))
         return rows
-    offsets, words, values = array('i', [0]), array('i'), array('d')
-    for row in rows:
-        for w, v in row:
+    if not cython.compiled:
+        rows = [[] for _ in range(size)]
+        for (u, total), counts in table.items():
+            rows[u] = [(w, log((n + 0.2) / (total * raw[w] + 0.2))) for w, n in counts.items()]
+        return rows
+    offsets, words, values = array('i'), array('i'), array('d')
+    for (u, total), counts in table.items():
+        if u < len(offsets):
+            raise ValueError("Cue rows must be sorted by source")
+        while len(offsets) <= u:
+            offsets.append(len(words))
+        for w, n in counts.items():
             words.append(w)
-            values.append(v)
+            values.append(log((n + 0.2) / (total * raw[w] + 0.2)))
+    while len(offsets) <= size:
         offsets.append(len(words))
     return offsets, words, values
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def _summarize(table, history: tuple, size: Py_ssize_t):
     """Sum signed evidence and retain the strongest positive cue separately."""
     if cython.compiled:
@@ -575,8 +1356,7 @@ def _summarize(table, history: tuple, size: Py_ssize_t):
                 w = words[i]
                 v = values[i]
                 totals[w] += v
-                if v > peaks[w]:
-                    peaks[w] = v
+                peaks[w] = v if v > peaks[w] else peaks[w]
     else:
         totals, peaks = [0.0] * size, [0.0] * size
         for u in history:
@@ -634,6 +1414,7 @@ def _spectral_prepare(self):
     if cython.compiled:
         cython.declare(R=Py_ssize_t, K=Py_ssize_t, r=Py_ssize_t, k=Py_ssize_t, n_em=Py_ssize_t,
                        ng=double, nl=double, inv_g=double, inv_l=double, mx=double, zs=double, p=double)
+    self._doc_norm = self._loc_norm = self._em_entropy = 0.0
     use_g = False
     use_l = False
     ug = None
@@ -647,6 +1428,7 @@ def _spectral_prepare(self):
         for r in range(R):
             ng += doc_vec[r] * doc_vec[r]
             nl += loc_vec[r] * loc_vec[r]
+        self._doc_norm, self._loc_norm = sqrt(ng), sqrt(nl)
         if ng > 1e-12:
             use_g = True
             inv_g = 1.0 / sqrt(ng + 0.05)
@@ -679,12 +1461,15 @@ def _spectral_prepare(self):
             zs += p
         em_k_buf: cython.int[::1] = self.em_act_k
         em_p_buf: double[::1] = self.em_act_p
+        entropy: double = 0.0
         for k in range(K):
             p = em_ps[k] / zs
             if p > 1e-4:
                 em_k_buf[n_em] = k
                 em_p_buf[n_em] = p
                 n_em += 1
+                entropy -= p * log(p)
+        self._em_entropy = entropy
         em_act_k = self.em_act_k
         em_act_p = self.em_act_p
     return use_g, ug, use_l, ul, em_act_k, em_act_p, n_em
@@ -694,15 +1479,15 @@ def _spectral_prepare(self):
 @cython.wraparound(False)
 def _apply_spectral(self, weights: double[::1], first: Py_ssize_t, share: double[::1],
                     position: float, prep):
-    """Apply centered Document SVD (global + local scene + v0) and EM K=16 lift in one cache-friendly pass."""
+    """Apply global and local document vectors and the EM lift."""
     use_g, ug_arr, use_l, ul_arr, em_k_arr, em_p_arr, n_em_in = prep
     has_em: cython.bint = n_em_in > 0
     if not (use_g or use_l or has_em):
         return
     if cython.compiled:
-        cython.declare(V=Py_ssize_t, R=Py_ssize_t, K=Py_ssize_t, j=Py_ssize_t, r=Py_ssize_t,
-                       w=Py_ssize_t, off=Py_ssize_t, eoff=Py_ssize_t, a=Py_ssize_t, n_em=Py_ssize_t,
-                       tag_j=Py_ssize_t, dg=double, dl=double, vs=double, mix=double, el=double,
+        cython.declare(V=Py_ssize_t, R=Py_ssize_t, j=Py_ssize_t, r=Py_ssize_t,
+                       w=Py_ssize_t, off=Py_ssize_t, a=Py_ssize_t, n_em=Py_ssize_t,
+                       tag_j=Py_ssize_t, dg=double, dl=double, mix=double, el=double,
                        adj=double, sh=double, rep=cython.bint, both_gl=cython.bint,
                        b0=double, b1=double, b2=double, b3=double,
                        b4=double, b5=double, b6=double, b7=double, b8=double, b9=double,
@@ -715,7 +1500,6 @@ def _apply_spectral(self, weights: double[::1], first: Py_ssize_t, share: double
 
     V = len(weights)
     R = self.doc_R
-    K = self.em_K
     tag_j = self.tag - first if self.tag >= first else -1
     seen: cython.int[::1] = self.seen
 
@@ -727,71 +1511,78 @@ def _apply_spectral(self, weights: double[::1], first: Py_ssize_t, share: double
     em_k: cython.int[::1] = em_k_arr if has_em else array('i', [0])
     em_p: double[::1] = em_p_arr if has_em else _buffer(1)
     n_em = n_em_in
-    both_gl = use_g and use_l
+    global_on: cython.bint = use_g
+    local_on: cython.bint = use_l
+    both_gl = global_on and local_on
     g_base = b0 + b3 * position
 
-    # Precompute combined vector for the ~97% of words that are unseen with zero lexical share.
-    u_comb_arr = self.doc_ucomb
-    u_comb: double[::1] = u_comb_arr if both_gl else _buffer(1)
+    # Accumulate in small contiguous tiles without changing summation order.
+    W: Py_ssize_t = 16
+    K: Py_ssize_t = self.em_K
+    h: Py_ssize_t
+    start: Py_ssize_t
+    coeff: double
+    combined: double[::1] = _buffer(R)
     if both_gl:
         for r in range(R):
-            u_comb[r] = g_base * ug[r] + b4 * ul[r]
-
-    for j in range(V):
-        if j == tag_j:
-            continue
-        w = first + j
-        rep = seen[w] >= 0
-        sh = share[w]
-        adj = 0.0
-        if both_gl:
-            off = j * R
-            if (not rep) and sh == 0.0:
-                dg = 0.0
+            combined[r] = g_base * ug[r] + b4 * ul[r]
+    # More than one separator prefix may predict a word at this position.
+    # Only committing a word changes either projection.
+    dots: double[::1] = self.doc_dots
+    mixes: double[::1] = self.em_mixes
+    if self.projected_at != self.position:
+        for start in range(0, V, 16):
+            for h in range(16):
+                dots[start + h] = mixes[start + h] = 0.0
+            if both_gl:
                 for r in range(R):
-                    dg += u_comb[r] * V_score[off + r]
-                adj += dg + v0[j] * b6
-            else:
-                dg = 0.0
-                dl = 0.0
-                for r in range(R):
-                    vs = V_score[off + r]
-                    dg += ug[r] * vs
-                    dl += ul[r] * vs
-                adj += dg * (g_base + (b1 if rep else 0.0) + b2 * sh)
-                adj += v0[j] * (b6 + (b7 if rep else 0.0))
-                adj += dl * (b4 + (b5 if rep else 0.0))
-        elif use_g:
-            off = j * R
-            dg = 0.0
-            for r in range(R):
-                dg += ug[r] * V_score[off + r]
-            adj += dg * (g_base + (b1 if rep else 0.0) + b2 * sh)
-            adj += v0[j] * (b6 + (b7 if rep else 0.0))
-        elif use_l:
-            off = j * R
-            dl = 0.0
-            for r in range(R):
-                dl += ul[r] * V_score[off + r]
-            adj += dl * (b4 + (b5 if rep else 0.0))
+                    coeff = combined[r]
+                    off = start * R + r * 16
+                    for h in range(16):
+                        dots[start + h] += coeff * V_score[off + h]
+            if has_em:
+                for a in range(n_em):
+                    coeff = em_p[a]
+                    off = start * K + em_k[a] * 16
+                    for h in range(16):
+                        mixes[start + h] += coeff * em_ratios[off + h]
         if has_em:
-            eoff = j * K
-            mix = 0.0
-            for a in range(n_em):
-                mix += em_p[a] * em_ratios[eoff + em_k[a]]
-            if mix > 1e-6:
-                el = log(mix)
-                if el > 4.0:
-                    el = 4.0
-                elif el < -4.0:
-                    el = -4.0
-                adj += el * (b8 + (b9 if rep else 0.0))
-        if adj != 0.0:
-            if adj > 6.0:
-                adj = 6.0
-            elif adj < -6.0:
-                adj = -6.0
-            weights[j] *= exp(adj)
+            for j in range(V):
+                mix = mixes[j]
+                mixes[j] = max(-4.0, min(4.0, log(mix))) if mix > 1e-6 else 0.0
+        self.projected_at = self.position
+
+    for start in range(0, V, 16):
+        for h in range(min(V - start, W)):
+            j = start + h
+            if j == tag_j or not weights[j]:
+                continue
+            w = first + j
+            rep = seen[w] >= 0
+            sh = share[w]
+            adj = 0.0
+            if both_gl and not rep and sh == 0.0:
+                adj = dots[j] + v0[j] * b6
+            else:
+                if global_on:
+                    dg = 0.0
+                    for r in range(R):
+                        dg += ug[r] * V_score[start * R + r * W + h]
+                    adj += dg * (g_base + (b1 if rep else 0.0) + b2 * sh)
+                    adj += v0[j] * (b6 + (b7 if rep else 0.0))
+                if local_on:
+                    dl = 0.0
+                    for r in range(R):
+                        dl += ul[r] * V_score[start * R + r * W + h]
+                    adj += dl * (b4 + (b5 if rep else 0.0))
+            if has_em:
+                adj += mixes[j] * (b8 + (b9 if rep else 0.0))
+            if adj != 0.0:
+                if adj > 6.0:
+                    adj = 6.0
+                elif adj < -6.0:
+                    adj = -6.0
+                weights[j] *= exp(adj)
 
 
 def _spectral_for_word(self, w: Py_ssize_t, first: Py_ssize_t, V: Py_ssize_t, prep):
@@ -803,22 +1594,20 @@ def _spectral_for_word(self, w: Py_ssize_t, first: Py_ssize_t, V: Py_ssize_t, pr
     dg = dl = v0_val = em_l = 0.0
     if use_g or use_l:
         R = self.doc_R
-        off = j * R
         V_score = self.doc_V_score
         if use_g:
             for r in range(R):
-                dg += ug[r] * V_score[off + r]
+                dg += ug[r] * V_score[(j // 16 * R + r) * 16 + j % 16]
             v0_val = self.doc_v0[j]
         if use_l:
             for r in range(R):
-                dl += ul[r] * V_score[off + r]
+                dl += ul[r] * V_score[(j // 16 * R + r) * 16 + j % 16]
     if n_em > 0:
-        K = self.em_K
-        eoff = j * K
         mix = 0.0
         em_ratios = self.em_ratios
+        K = self.em_K
         for a in range(n_em):
-            mix += em_p[a] * em_ratios[eoff + em_k[a]]
+            mix += em_p[a] * em_ratios[(j // 16 * K + em_k[a]) * 16 + j % 16]
         if mix > 1e-6:
             em_l = log(mix)
             if em_l > 4.0:
@@ -828,6 +1617,7 @@ def _spectral_for_word(self, w: Py_ssize_t, first: Py_ssize_t, V: Py_ssize_t, pr
     return dg, dl, v0_val, em_l
 
 
+@cython.boundscheck(False)
 def _context(self, weights: double[::1], first: Py_ssize_t, factor: double[::1],
              share: double[::1], strength: double[::1], position: float,
              speech: cython.bint, history: tuple, target: Py_ssize_t):
@@ -882,7 +1672,7 @@ def _context(self, weights: double[::1], first: Py_ssize_t, factor: double[::1],
     if cython.compiled:
         cython.declare(coef=cython.double[32])
         for j in range(32):
-            coef[j] = self.word_mixer[j]
+            coef[j] = self.word_mixer[j]  # noqa: F821 - Cython stack array
     else:
         coef = tuple(self.word_mixer[:32])
     near_bias: float = coef[0] + coef[1] * position + coef[2] * speech
@@ -917,12 +1707,13 @@ def _context(self, weights: double[::1], first: Py_ssize_t, factor: double[::1],
 def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, factor: double[::1],
            lift: double[::1], strength: double[::1], share: double[::1], position: float,
            pooled: double[::1], orders: cython.uchar[::1], past: tuple, target: Py_ssize_t,
-           layout, matched: dict):
+           layout, matched: dict, slot, lex_len: Py_ssize_t, avals, sentb: Py_ssize_t):
     """Condition recurrence, discourse, skip, and spectral evidence on what the prefix explains."""
     if cython.compiled:
         cython.declare(w=Py_ssize_t, n=Py_ssize_t, boost=double, prior=double, mass=double,
                        rate=double, burst=double, age=double, pair=double, p=double,
                        cue=double, overlap=double)
+    apply_odds(self, weights, first, 1 if quoted else 0, sentb)
     freq: double[::1] = self.log_freq
     count: dict = self.count
     specificity: double[::1] = self.specificity
@@ -941,6 +1732,18 @@ def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, fact
     speech: cython.bint = quoted
     now: Py_ssize_t = self.position
     beta: double[::1] = self.repeat_mix
+    slot_await = slot.awaiting
+    slot_quoted = slot.quoted
+    slot_age = slot.age
+    slot_sip = slot.sentences_in_paragraph
+    slot_nrec = slot.recent_count
+    slot_followed_cls = slot.follower_class
+    slot_eff_followed = slot.follower
+    slot_next_sent = slot.sentence
+    ent_active: cython.bint = self.entity_active
+    eb: double[::1] = self.entity_mix
+    word_sent: dict = self.s_word_sent
+    copy_features(self, first, share, strength, speech, lex_len)
 
     # 1. Within-story recurrences, bigram, trigram, other_case
     for w, n in count.items():
@@ -963,12 +1766,30 @@ def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, fact
                          + beta[12] * pooled[group] + beta[13] * rate + beta[14] * burst)
         boost += log1p(triples.get(w, 0)) * (beta[15] + beta[16] * strength[w] + beta[17] * rate)
         boost += beta[18] * log1p(n) * speech
+        if ent_active:
+            once = 1.0 if n == 1 else 0.0
+            multi = 1.0 if n >= 2 else 0.0
+            sent_w = word_sent.get(w, -9)
+            recent_sent = 1.0 if sent_w >= slot_next_sent - 1 else 0.0
+            same_sent = 1.0 if sent_w == slot_next_sent else 0.0
+            aw = 1.0 if slot_await else 0.0
+            qw = 1.0 if slot_quoted else 0.0
+            age_s = slot_age
+            if age_s > 8:
+                age_s = 8
+            age_s = age_s / 8.0
+            fh = 1.0 if slot_eff_followed and w == slot_eff_followed else 0.0
+            fch = 1.0 if slot_eff_followed and slot_followed_cls == groups[w] - first else 0.0
+            boost += (eb[0] * once + eb[1] * multi + eb[2] * recent_sent + eb[3] * same_sent
+                      + eb[4] * once * aw + eb[5] * multi * aw + eb[6] * recent_sent * aw
+                      + eb[7] * once * qw + eb[8] * multi * qw
+                      + eb[9] * recent_sent * qw + eb[10] * age_s + eb[11] * fh + eb[12] * fch)
         weights[w - first] *= exp(boost)
         alt = other[w]
         if alt >= first:
             weights[alt - first] *= exp(beta[19] * log1p(n))
 
-    # 2. Zero-artifact discourse additions (skip2, case-folded bigram, causal pronouns)
+    # 2. Skip bigrams, case-folded pairs and pronoun cues
     if beta[20]:
         sk2_row = self.skip2.get(before)
         if sk2_row:
@@ -1026,9 +1847,26 @@ def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, fact
         boost += beta[2] * bool(self.mentions) + beta[3] * speech + beta[4] * position
         group = groups[tag]
         boost += 0.17 * lift[group] - 0.11 * strength[tag]
+        if self.name_slot_active:
+            nb: double[::1] = self.name_slot_mix
+            aw = 1.0 if slot_await else 0.0
+            qw = 1.0 if slot_quoted else 0.0
+            age10 = slot_age
+            if age10 > 10:
+                age10 = 10
+            age10 = age10 / 10.0
+            nrec4 = slot_nrec
+            if nrec4 > 4:
+                nrec4 = 4
+            nrec4 = nrec4 / 4.0
+            sip3 = slot_sip
+            if sip3 > 3:
+                sip3 = 3
+            sip3 = sip3 / 3.0
+            boost += nb[0] * aw + nb[1] * aw * qw + nb[2] * age10 + nb[3] * nrec4 + nb[4] * sip3
         weights[tag - first] *= exp(boost)
 
-    # 5. Multi-band cue context + Spectral Document SVD & EM K=16
+    # 5. Multi-band cues, spectral document model and EM topics
     prep = _spectral_prepare(self)
     pair_list = _context(self, weights, first, factor, share, strength, position, speech, past, target)
     if pair_list:
@@ -1038,21 +1876,92 @@ def _adapt(self, weights: double[::1], first: Py_ssize_t, h: tuple, quoted, fact
             spec_pair = (_spectral_for_word(self, sel[0], first, V, prep),
                          _spectral_for_word(self, sel[1], first, V, prep))
             self._collect(pair_rows, h, speech, position, lift, pooled, strength, share, orders,
-                          hint_rows, layout, matched, spec_pair)
+                          hint_rows, layout, matched, spec_pair, slot, avals, sentb)
     elif not target:
+        if self.has_gate or self.learning_gate:
+            rep0, new0, _ = _word_totals(self, weights, factor)
+            self.pre_repeat = rep0 / (rep0 + new0 + 1e-30)
         _apply_spectral(self, weights, first, share, position, prep)
 
+    # Word calibration predicts the pooled name label. Apply its
+    # multiplier before splitting name mass. Literal copying happens later.
+    feats: dict = self.copy_feat
+    if feats:
+        beta_c: double[::1] = self.copy_mix
+        for w, fv in feats.items():
+            score: float = 0.0
+            for j in range(len(fv)):
+                score += beta_c[j] * fv[j]
+            if score < -6.0:
+                score = -6.0
+            elif score > 6.0:
+                score = 6.0
+            weights[w - first] *= exp(score)
+
+    recent: list = []
     if self.names:
         mass = weights[tag - first]
-        prior = 0.05 * mass if self.mentions else mass
-        for w, p in self.names.items():
-            weights[w - first] = prior * p
-        if self.mentions:
-            recent = (mass - prior) * factor[group] / sum(self.mentions.values())
-            return [(name, recent * c) for name, c in self.mentions.items()]
-    return []
+        if not self.mentions:
+            for idx, p in self.name_list:
+                weights[idx] = mass * p
+        else:
+            aw_i = 1 if slot_await else 0
+            qw_i = 1 if slot_quoted else 0
+            age_raw_v = slot_age
+            age_b = 0 if age_raw_v == 0 else (1 if age_raw_v <= 2 else 2)
+            ci = (aw_i * 2 + qw_i) * 3 + age_b
+            theta = self.name_theta[ci]
+            p0 = 1.0 / (1.0 + exp(-(-2.9444389791664403 + self.name_delta[ci])))
+            prior = p0 * mass
+            recent_pool = (1.0 - p0) * mass
+            mentions = self.mentions
+            S = 0.0
+            for nm_c in mentions.values():
+                S += nm_c
+            invS = 1.0 / S if S > 0.0 else 0.0
+            rec_names = self.name_recent
+            hero_name = self.hero
+            name_map = self.name_id_by_bytes
+            base_names = self.names
+            Z = prior
+            nrec_len = len(rec_names)
+            for nm_key, nm_c in mentions.items():
+                nm_wid = name_map.get(nm_key, 0)
+                nm_pk = base_names.get(nm_wid, 0.0) if nm_wid else 0.0
+                nm_base = prior * nm_pk + recent_pool * nm_c * invS
+                nm_rank = 2
+                for ri in range(nrec_len):
+                    if rec_names[ri] == nm_key:
+                        nm_rank = ri if ri < 2 else 2
+                        break
+                nm_st = nm_rank + (3 if nm_key == hero_name else 0)
+                Z += exp(theta[nm_st]) * nm_base - prior * nm_pk
+            scale = mass / Z if Z > 0.0 else 0.0
+            base_scale = prior * scale
+            for idx, p in self.name_list:
+                weights[idx] = base_scale * p
+            factor_g = factor[group]
+            for nm_key, nm_c in mentions.items():
+                nm_wid = name_map.get(nm_key, 0)
+                nm_pk = base_names.get(nm_wid, 0.0) if nm_wid else 0.0
+                nm_rank = 2
+                for ri in range(nrec_len):
+                    if rec_names[ri] == nm_key:
+                        nm_rank = ri if ri < 2 else 2
+                        break
+                nm_st = nm_rank + (3 if nm_key == hero_name else 0)
+                nm_w = exp(theta[nm_st])
+                nm_recent = recent_pool * nm_c * invS
+                if nm_wid:
+                    nm_base = prior * nm_pk + nm_recent
+                    weights[nm_wid - first] += (nm_w * nm_base - prior * nm_pk) * scale
+                else:
+                    recent.append((nm_key, nm_w * nm_recent * scale * factor_g))
+    return recent
 
 
+@cython.boundscheck(False)
+@cython.wraparound(False)
 def _marginalize(pairs, weights: double[::1], factor: double[::1]):
     """Accumulate in vocabulary order so both implementations agree bit for bit."""
     if cython.compiled:
@@ -1075,14 +1984,16 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
                  previous: Py_ssize_t, speech: cython.bint, target: Py_ssize_t):
     """Adjust separator scores for sentence/paragraph cadence, dialogue, and story style."""
     if cython.compiled:
-        cython.declare(x=double[60], i=Py_ssize_t, j=Py_ssize_t, w=Py_ssize_t,
+        cython.declare(x=double[74], i=Py_ssize_t, j=Py_ssize_t, w=Py_ssize_t,
                        stop=double, comma=double, line=double, quote=double, question=double,
                        shout=double, apos=double, dbl_line=double, seen=double, pair=double,
                        score=double, space=double, prob=double, mass=double,
                        g_burst=double, same_eos=double, age_rec=double,
-                       w_since_eos=Py_ssize_t, eos_cnt=Py_ssize_t, n_iter=Py_ssize_t)
+                       w_since_eos=Py_ssize_t, eos_cnt=Py_ssize_t, n_iter=Py_ssize_t,
+                       say_prev=double, say_seen=double, say_age=double, q_seen=double,
+                       q_age=double, para_age=double, age_d=Py_ssize_t)
     else:
-        x = [0.0] * 60
+        x = [0.0] * 74
     first: Py_ssize_t = SPACE
     training: cython.bint = target != 0
     mass = 0.0
@@ -1101,7 +2012,8 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
             return
     coeff: double[::1] = self.gap_mixer
     counts: list = self.delimiters
-    symbols: list = self.symbols
+    flags: cython.uchar[::1] = self.separator_flags
+    bits: Py_ssize_t
     followers: dict = self.separators.get(previous, {})
     style: list = self.style
     words: Py_ssize_t = self.position
@@ -1132,6 +2044,34 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
     quote_story: float = log(((style[3] + 2.0 * self.base_quote) / (eos_cnt + 2.0)) / self.base_quote)
     cq_len: float = (log1p(self.words_in_quote + 1) - 1.8) if speech else 0.0
     oq_eos: float = 1.0 if ((not speech) and (w_since_eos + 1) >= 4) else 0.0
+    if self.a_say_tok[previous]:
+        say_prev = 1.0
+        say_seen = 1.0
+        say_age = 0.0
+    else:
+        say_prev = 0.0
+        if self.a_say_pos >= 0:
+            say_seen = 1.0
+            age_d = words - self.a_say_pos
+            if age_d < 0:
+                age_d = 0
+            say_age = log1p(age_d)
+        else:
+            say_seen = 0.0
+            say_age = 0.0
+    if self.a_quote_pos >= 0:
+        q_seen = 1.0
+        age_d = words - self.a_quote_pos
+        if age_d < 0:
+            age_d = 0
+        q_age = log1p(age_d)
+    else:
+        q_seen = 0.0
+        q_age = 0.0
+    age_d = words - self.a_para_pos
+    if age_d < 0:
+        age_d = 0
+    para_age = log1p(age_d)
     last_eos: Py_ssize_t = self.last_eos
     last_seen_eos: dict = self.last_seen_eos
 
@@ -1140,7 +2080,11 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
     for i in range(n_iter):
         w = sampled[i] if training else first + i
         space = w == first
-        stop, comma, line, quote, question, shout, apos, dbl_line = symbols[w]
+        bits = flags[w]
+        stop, comma = bits & 1, (bits >> 1) & 1
+        line, quote = (bits >> 2) & 1, (bits >> 3) & 1
+        question, shout = (bits >> 4) & 1, (bits >> 5) & 1
+        apos, dbl_line = (bits >> 6) & 1, (bits >> 7) & 1
         seen = log1p(counts[w])
         pair = log1p(followers.get(w, 0))
         prob = log(max(1e-6, weights[w - first] * factor[w] / mass))
@@ -1163,6 +2107,10 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
             g_burst, same_eos, stop * eos_len_lift, line * nl_sent_lift,
             line * nl_story, dbl_line * nnl_story, shout * excl_story, question * quest_story,
             quote * quote_story, quote * cq_len, quote * oq_eos, age_rec,
+            say_prev, say_prev * stop, say_prev * comma,
+            say_prev * quote, say_prev * space, say_seen, say_age,
+            say_age * quote, q_seen, q_age, q_age * quote,
+            q_age * space, para_age, para_age * space,
         ]
         if training:
             rows.append(list(x))
@@ -1171,9 +2119,296 @@ def _punctuation(self, weights: double[::1], factor: double[::1],
                 rows.clear()
         else:
             score = 0.0
-            for j in range(60):
+            for j in range(74):
                 score += x[j] * coeff[j]
             weights[i] *= exp(-6.0 if score < -6.0 else 6.0 if score > 6.0 else score)
+
+
+def _substitutions(self, history: tuple, depth: Py_ssize_t, lex,
+                   first: Py_ssize_t, distance: Py_ssize_t):
+    """Try a neighbour in one history position, keeping only longer matches.
+
+    Back off through those rows in decreasing order. Whatever mass they do
+    not allocate goes back to the original distribution. The pilot and the
+    decoder must build exactly the same proposals.
+    """
+    if cython.compiled:
+        cython.declare(i=Py_ssize_t, word=Py_ssize_t, k=Py_ssize_t, other=Py_ssize_t,
+                       longest=Py_ssize_t, best=Py_ssize_t, bucket=Py_ssize_t,
+                       n=Py_ssize_t, count=cython.long, row=dict, total=double,
+                       weight=double, norm=double, used=double, reserve=double,
+                       mass=double, value=double, discount=double)
+    n = len(history)
+    word = history[n - distance]
+    if word < first or depth >= n:
+        return None
+    offsets: cython.int[::1] = self.nb_off
+    ids: cython.int[::1] = self.nb_ids
+    strength: cython.uchar[::1] = self.nb_b
+    omega: double[::1] = self.omega
+    best, longest, norm = 4, depth, 0.0
+    proposals = []
+    for i in range(offsets[word], offsets[word + 1]):
+        bucket = strength[i]
+        weight = omega[bucket]
+        if weight <= 0.0:
+            continue
+        tail = (ids[i],) + history[n - distance + 1:]
+        mass, used = 1.0, 0.0
+        entries = []
+        matched = False
+        for k in range(n, max(depth, distance - 1), -1):
+            row = lex.get(history[n - k:n - distance] + tail)
+            if not row:
+                continue
+            matched = True
+            longest = max(longest, k)
+            total = float(sum(row.values()))
+            reserve = 0.0
+            for other, count in row.items():
+                discount = 0.78 if count == 1 else 1.15 if count == 2 else 1.4
+                reserve += discount
+                if other >= first:
+                    value = mass * (count - discount) / total
+                    used += value
+                    entries.append((other, value))
+            mass = mass * reserve / total
+        if matched:
+            best = min(best, bucket)
+            norm += weight
+            proposals.append((weight, 1.0 - used, entries))
+    if norm <= 0.0:
+        return None
+    index = (distance - 1) * 12 + (min(3, longest - depth) - 1) * 4 + best
+    return index, norm, proposals
+
+
+def _analogy_event(self, groups: double[::1], total: double, depth: Py_ssize_t, rows):
+    """Collect a pilot likelihood and its changes along each proposed direction."""
+    target = self.an_target
+    prob = groups[target] / total
+    if prob <= 0.0:
+        return
+    incoming, outgoing = [0.0] * 4, [0.0] * 4
+    if self.nb_rev is not None:
+        for other, bucket in self.nb_rev[target]:
+            incoming[bucket] += groups[other]
+    inverse = 1.0 / total
+    incoming = [x * inverse for x in incoming]
+    for i in range(self.nb_off[target], self.nb_off[target + 1]):
+        outgoing[self.nb_b[i]] += 1.0
+    effects = [-1, 0.0, -1, 0.0]
+    for j, proposal in enumerate(rows):
+        if proposal is None:
+            continue
+        index, norm, candidates = proposal
+        reserve = added = 0.0
+        for weight, backoff, entries in candidates:
+            reserve += weight * backoff
+            contribution = 0.0
+            for word, value in entries:
+                if word == target:
+                    contribution += value
+            added += weight * contribution
+        effects[2 * j] = index
+        effects[2 * j + 1] = prob * (reserve / norm - 1.0) + added / norm
+    self.an_events.append((prob, *effects, min(4, depth), *incoming, *outgoing))
+
+
+@cython.boundscheck(False)
+@cython.cdivision(True)
+def _apply_graft(self, weights: double[::1], factor: double[::1], first: Py_ssize_t,
+                 history: tuple, depth: Py_ssize_t, lex):
+    """Apply the learned neighbour mixtures to pooled word probabilities.
+
+    The alias redistribution preserves all within-name ratios. Output smoothing
+    reads from a separate buffer so that an edge cannot propagate twice.
+    """
+    collecting = self.an_target >= first
+    if not (collecting or self.an_graft_on or self.an_smooth_on):
+        return
+    rows = []
+    for offset in range(2):
+        if collecting or self.an_j_on[offset]:
+            rows.append(_substitutions(self, history, depth, lex, first, offset + 1))
+        else:
+            rows.append(None)
+    if cython.compiled:
+        cython.declare(i=Py_ssize_t, alias=Py_ssize_t, index=Py_ssize_t, k=Py_ssize_t,
+                       count=Py_ssize_t, entry=Py_ssize_t, total=double, mass=double,
+                       value=double, scale=double, mix=double, norm=double, weight=double,
+                       backoff=double, part=double, flow=double)
+    aliases: cython.int[::1] = self.tok_alias
+    classes: cython.int[::1] = self.tok_class
+    original: double[::1] = self.gm
+    mixed: double[::1] = self.gm2
+    final: double[::1] = self.gm3
+    additions: double[::1] = self.gadd
+    count = len(original)
+    for alias in range(count):
+        original[alias] = 0.0
+    total = 0.0
+    for i in range(len(weights)):
+        mass = weights[i] * factor[classes[i]]
+        original[aliases[i]] += mass
+        total += mass
+    if total <= 0.0:
+        return
+    if collecting:
+        _analogy_event(self, original, total, depth, rows)
+        return
+
+    scale = 1.0
+    for proposal in rows:
+        if proposal is None:
+            continue
+        index, norm, candidates = proposal
+        mix = self.analogy_w[index]
+        if mix <= 0.0:
+            continue
+        scale -= mix
+        for weight, backoff, entries in candidates:
+            part = mix * weight / norm
+            scale += part * backoff
+            for entry, value in entries:
+                additions[entry] += part * value
+    for alias in range(count):
+        mixed[alias] = original[alias] * scale + total * additions[alias]
+        additions[alias] = 0.0
+        final[alias] = mixed[alias]
+    if self.an_smooth_on:
+        edges = self.sm_edges[min(4, depth)]
+        src: cython.int[::1] = edges[0]
+        dst: cython.int[::1] = edges[1]
+        rates: double[::1] = edges[2]
+        for k in range(len(src)):
+            alias = src[k]
+            flow = mixed[alias] * rates[k]
+            final[alias] -= flow
+            final[dst[k]] += flow
+    for i in range(len(weights)):
+        alias = aliases[i]
+        if original[alias] > 0.0:
+            weights[i] *= final[alias] / original[alias]
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def _word_totals(self, weights: double[::1], factor: double[::1]):
+    """Mass on repeated and new non-name words. Match repeats ignoring case."""
+    if cython.compiled:
+        cython.declare(j=Py_ssize_t, v=double, repeat=double, new=double, peak=double)
+    classes: cython.int[::1] = self.tok_class
+    seen: cython.uchar[::1] = self.seen_fold
+    names: cython.uchar[::1] = self.is_name
+    repeat = new = peak = 0.0
+    for j in range(len(weights)):
+        if not names[j]:
+            v = weights[j] * factor[classes[j]]
+            if seen[j]:
+                repeat += v
+            else:
+                new += v
+            if v > peak:
+                peak = v
+    return repeat, new, peak
+
+
+@cython.boundscheck(False)
+@cython.cdivision(True)
+def _reliability(self, weights: double[::1], factor: double[::1], first: Py_ssize_t,
+                 history, position, depth, phase, quoted, tail, rem):
+    """Correct repeat odds, then calibrate the resulting word probabilities.
+
+    The fit path records the very same bins and features that the decoder
+    uses. Only the caller, after this calculation, observes the right word.
+    """
+    # Keep the denominator native in the per-word calibration loop.
+    if cython.compiled:
+        cython.declare(rep=double, new=double, peak=double, total=double)
+    rep, new, peak = _word_totals(self, weights, factor)
+    total = rep + new
+    if total <= 0.0:
+        return
+    followers = self.bigram.get(history[-1], {})
+    triples = self.trigram.get(history[-2:], {})
+    classes: cython.int[::1] = self.tok_class
+    names: cython.uchar[::1] = self.is_name
+    seen: cython.uchar[::1] = self.seen_fold
+    if cython.compiled:
+        cython.declare(i=Py_ssize_t, j=Py_ssize_t, word=Py_ssize_t, now=Py_ssize_t,
+                       k=Py_ssize_t, band=Py_ssize_t, v=double, scale=double,
+                       prob=double, bg=double, tg=double, adj=double)
+    now = self.position
+    scale = 1.0
+    if self.learning_gate or self.has_gate:
+        eps = 1e-30
+        logit = max(-8.0, min(8.0, log((rep + eps) / (new + eps))))
+        bg, tg = 0.0, 0.0
+        for word in followers:
+            j = word - first
+            if j >= 0 and not names[j]:
+                bg += weights[j] * factor[classes[j]]
+        for word in triples:
+            j = word - first
+            if j >= 0 and not names[j]:
+                tg += weights[j] * factor[classes[j]]
+        before = self.pre_repeat
+        x = [1., position * .5, min(now / 200., 1.), float(now == self.stop),
+             float(quoted), depth / 6., max(-8., log(tail)) / 8., max(-8., log(rem)) / 8.,
+             log1p(len(self.count)) / 8., len(self.count) / (now + 1.),
+             self.rep_rate, self.last_rep, log1p(len(self.mentions)) / 3.,
+             log1p(len(followers)) / 5., log1p(len(triples)) / 3.,
+             log1p(max(0, now - self.pause)) / 6.,
+             log1p(self._doc_norm) / 5., log1p(self._loc_norm) / 5.,
+             self._em_entropy / 3., log1p(self.em_n) / 5., rep / total, logit / 8.,
+             before, peak / total, phase / 16., bg / total, tg / total]
+        if self.learning_gate:
+            self.gate_row = x, logit
+            return
+        adj = 0.0
+        for i in range(len(x)):
+            adj += self.gate[i] * x[i]
+        scale = exp(max(-4., min(4., adj)))
+        total = rep * scale + new
+    status: cython.uchar[::1] = self.word_status
+    touches: cython.int[::1] = self.seen
+    burst: cython.uchar[::1] = self.burst_bin
+    multipliers: double[::1] = self.band_weights
+    collecting: cython.bint = self.learning_band
+    active: cython.bint = self.has_band or collecting
+    expected: double[::1] = self.band_expected
+    indices: cython.int[::1] = self.band_indices
+    if active:
+        for word, count in self.count.items():
+            status[word - first] = 2 if count > 1 else (5 if now - touches[word] <= 8 else 1)
+        for word in followers:
+            if word >= first:
+                status[word - first] = 3
+        for word in triples:
+            if word >= first:
+                status[word - first] = 4
+    for j in range(len(weights)):
+        if names[j]:
+            continue
+        v = weights[j] * (scale if seen[j] else 1.0)
+        if active:
+            prob = v * factor[classes[j]] / total
+            band = 15
+            # All smaller positive probabilities saturate at the final bin.
+            if prob >= 1.0 / 32768:
+                if cython.compiled:
+                    band = -ilogb(prob) - 1
+                else:
+                    band = -frexp(prob)[1]
+                band = min(15, max(0, band))
+            k = (status[j] * 8 + burst[j]) * 16 + band
+            if collecting:
+                expected[k] += prob
+                indices[j] = k
+            else:
+                v *= multipliers[k]
+        weights[j] = v
 
 
 def next_run(self, target: Py_ssize_t = 0):
@@ -1182,11 +2417,16 @@ def next_run(self, target: Py_ssize_t = 0):
         cython.declare(first=Py_ssize_t, w=Py_ssize_t, i=Py_ssize_t,
                        word=double[::1], group=double[::1], uni=double[::1],
                        weights=double[::1], tail=double, rem=double, v=double,
-                       p=double, r=double, adj=double, reg=list, groups=list)
+                       p=double, r=double, adj=double, reg=list, groups=list,
+                       cc=Py_ssize_t, aa=Py_ssize_t, off=Py_ssize_t, bb=double,
+                       nc=Py_ssize_t, nanc=Py_ssize_t, aval=cython.long[16])
     if self.following is not None:
         return self.following
     gap: cython.bint = self.prefix.isalpha()
     prev, h, q = self._boundary()
+    slot = None
+    if not gap:
+        slot = self._slot_query(prev, q)
     first, lex, cls, uni, ratios, bases, pairs, index, lexical_rows, class_rows = self.models[gap]
 
     position: float = 0.0 if gap else log((self.position + 10) / 100)
@@ -1237,6 +2477,33 @@ def next_run(self, target: Py_ssize_t = 0):
             score += (beta[0] + beta[1] * lift[i] + beta[2] * dialogue + beta[3] * order) * lift[i]
             score += beta[4] * pooled[i] + beta[5] * (mass > 0)
             factor[i] = exp(score)
+    if (not gap) and target == 0 and self.slot_active:
+        lift_flat: double[::1] = self.slot_lift_flat
+        smix: double[::1] = self.slot_mix
+        soff: cython.int[::1] = self.slot_offsets
+        nc = self.slot_classes
+        nanc = len(self.slot_offsets)
+        if cython.compiled:
+            for aa in range(nanc):
+                aval[aa] = slot[aa]  # noqa: F821 - Cython stack array
+        else:
+            aval = slot
+        for cc in range(nc):
+            bb = 0.0
+            for aa in range(nanc):
+                bb += smix[aa] * lift_flat[soff[aa] + aval[aa] * nc + cc]
+            if bb > 6.0:
+                bb = 6.0
+            elif bb < -6.0:
+                bb = -6.0
+            factor[first + cc] *= exp(bb)
+    avals = None
+    sentb = 0
+    if not gap:
+        sentb = boundary_sentb(self, prev)
+        if self.anchor_offsets:
+            avals = anchor_values(self, prev, q)
+            apply_anchor_lifts(self, factor, avals)
     strength: double[::1] = None if gap else _buffer(first + len(weights))
     share: double[::1] = None if gap else _buffer(first + len(weights))
     freq: double[::1] = self.log_freq
@@ -1282,7 +2549,11 @@ def next_run(self, target: Py_ssize_t = 0):
     else:
         layout = (0.25 * phase, depth, log(tail), log(rem), length) if target else None
         recent = _adapt(self, weights, first, h, q, factor, lift, strength, share,
-                        position, pooled, orders, past, target, layout, matched)
+                        position, pooled, orders, past, target, layout, matched, slot, length, avals, sentb)
+        if target == 0:
+            _apply_graft(self, weights, factor, first, history, length, lex)
+            if self.has_gate or self.has_band or self.learning_gate or self.learning_band:
+                _reliability(self, weights, factor, first, h, position, length, phase, q, tail, rem)
     starts = _marginalize(pairs, weights, factor)
     for token, v in recent:
         starts[token[0]] += v
@@ -1295,6 +2566,8 @@ def next_run(self, target: Py_ssize_t = 0):
             v = oov_mass * (c / oov_sum)
             recent.append((token, v))
             starts[token[0]] += v
+    if not gap:
+        recent = copy_predict(self, starts, weights, factor, recent, first, length, target, slot)
     self.following = starts, values, index, factors, recent, prev, h, q
     return self.following
 
@@ -1350,7 +2623,7 @@ def mix_bytes(self, run: dict, end: float, observed: Py_ssize_t):
     mass: float = 1.0
     depth = seen = width = 0.0
     suffix: bytes = self.suffix
-    chars: dict = self.chars
+    chars = self.chars
     for j in range(min(len(suffix), 8), -1, -1):
         row = chars.get(suffix[-j:] if j else b'')
         if row:
@@ -1428,7 +2701,7 @@ def mix_bytes(self, run: dict, end: float, observed: Py_ssize_t):
                 other = b
                 break
         rows = []
-    coef: double[::1] = self.byte_mixer
+    coef: double[::1] = self.byte_coefs[1 if word else 0]
     position: float = log((self.position + 10) / 100)
     length: float = min(6, len(self.prefix))
     support: float = log1p(seen)
@@ -1488,9 +2761,416 @@ def mix_bytes(self, run: dict, end: float, observed: Py_ssize_t):
         out[b] = val
         norm += val
     if training:
-        self.contrasts.append([u - v for u, v in zip(*rows)])
+        self.byte_rows[1 if word else 0].append([u - v for u, v in zip(*rows)])
         self.forecast = None, share
         return
     probs = [out[b] / norm for b in range(256)]
     self.forecast = probs[:], share
     return probs
+
+
+# ---------------------------------------------------------------------------
+# Contextual token odds (aodds): 36 rows = seen x position tercile x quoted x sentence age
+# ---------------------------------------------------------------------------
+def fit_aodds(flat_arr, off_arr, first: Py_ssize_t, V: Py_ssize_t, quotes_toggle, sym_flags):
+    """Count row-indexed word frequencies and position terciles from training sequences.
+
+    Rows are (story position tercile) x (quoted) x (sentence-age bucket), 36 rows of V - first
+    words: row = ((seen * 3 + bin) * 2 + quoted) * 3 + sentence_age.
+    Returns (obs, uni, quni, cuts) with obs as an array('q') of shape 36 x (V - first).
+    """
+    if cython.compiled:
+        cython.declare(s=Py_ssize_t, i=Py_ssize_t, n=Py_ssize_t, w=Py_ssize_t, j=Py_ssize_t,
+                       pos=Py_ssize_t, q=Py_ssize_t, quoted=cython.bint, sid=Py_ssize_t,
+                       twin=Py_ssize_t, Vw=Py_ssize_t, tot=cython.longlong, k=cython.longlong,
+                       cum=cython.longlong, c0=Py_ssize_t, c1=Py_ssize_t, cap=Py_ssize_t,
+                       r=Py_ssize_t, bin_=Py_ssize_t, sflag=Py_ssize_t, t=Py_ssize_t,
+                       stop=Py_ssize_t, sentb=Py_ssize_t, fl=Py_ssize_t)
+    flat: cython.int[::1] = flat_arr
+    offs: cython.int[::1] = off_arr
+    qt: cython.uchar[::1] = quotes_toggle
+    sym: cython.uchar[::1] = sym_flags
+    Vw = V - first
+    cap = 4096
+    obs_arr = array('q', [0]) * (36 * Vw)
+    uni_arr = array('q', [0]) * Vw
+    quni_arr = array('q', [0]) * (2 * Vw)
+    hist_arr = array('q', [0]) * (2 * cap)
+    obs: cython.longlong[::1] = obs_arr
+    uni: cython.longlong[::1] = uni_arr
+    quni: cython.longlong[::1] = quni_arr
+    hist: cython.longlong[::1] = hist_arr
+    n = len(offs) - 1
+    for sid in range(n):
+        pos = 0
+        quoted = False
+        for i in range(offs[sid], offs[sid + 1]):
+            w = flat[i]
+            if w >= first:
+                q = 1 if quoted else 0
+                twin = pos if pos < cap else cap - 1
+                hist[q * cap + twin] += 1
+                j = w - first
+                uni[j] += 1
+                quni[q * Vw + j] += 1
+                pos += 1
+            elif w == 0:
+                pos += 1
+            if qt[i]:
+                quoted = not quoted
+    cuts = [0, 0, 0, 0]
+    for q in range(2):
+        tot = 0
+        for t in range(cap):
+            tot += hist[q * cap + t]
+        c0 = 0
+        c1 = 0
+        if tot > 0:
+            k = tot // 3
+            cum = 0
+            c0 = cap - 1
+            for t in range(cap):
+                cum += hist[q * cap + t]
+                if cum > k:
+                    c0 = t
+                    break
+            k = (2 * tot) // 3
+            cum = 0
+            c1 = cap - 1
+            for t in range(cap):
+                cum += hist[q * cap + t]
+                if cum > k:
+                    c1 = t
+                    break
+        cuts[2 * q] = c0
+        cuts[2 * q + 1] = c1
+    last_seen_arr = array('i', [-1]) * Vw
+    last_seen: cython.int[::1] = last_seen_arr
+    for sid in range(n):
+        pos = 0
+        stop = 0
+        quoted = False
+        for i in range(offs[sid], offs[sid + 1]):
+            w = flat[i]
+            if w >= first:
+                j = w - first
+                sflag = 1 if last_seen[j] == sid else 0
+                q = 1 if quoted else 0
+                if pos < cuts[2 * q]:
+                    bin_ = 0
+                elif pos > cuts[2 * q + 1]:
+                    bin_ = 2
+                else:
+                    bin_ = 1
+                d = pos - stop
+                sentb = 0 if d == 0 else (1 if d <= 3 else 2)
+                r = ((sflag * 3 + bin_) * 2 + q) * 3 + sentb
+                obs[r * Vw + j] += 1
+                last_seen[j] = sid
+                pos += 1
+            elif w == 0:
+                pos += 1
+            else:
+                fl = sym[w]
+                if fl & 1:
+                    stop = pos
+            if qt[i]:
+                quoted = not quoted
+    return obs_arr, uni_arr, quni_arr, cuts
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+@cython.cdivision(True)
+def apply_odds(self, weights: double[::1], first: Py_ssize_t, speech: cython.bint,
+               sentb: Py_ssize_t):
+    """Apply the precomputed odds for the current position and sentence bin."""
+    if not self.aodds_V:
+        return
+    table: double[::1] = self.odds_scale
+    codes: cython.schar[::1] = self.odds_q
+    center: Py_ssize_t = 128 + 256 * speech
+    rep: Py_ssize_t
+    seen: cython.int[::1] = self.seen
+    tag: Py_ssize_t = self.tag
+    size: Py_ssize_t = len(weights)
+    lo, hi = self.aodds_cuts[speech]
+    interval: Py_ssize_t = 0 if self.position < lo else 2 if self.position > hi else 1
+    start: Py_ssize_t = ((interval * 2 + speech) * 3 + sentb) * size
+    j: Py_ssize_t
+    for j in range(size):
+        if first + j != tag:
+            rep = 1 if seen[first + j] >= 0 else 0
+            weights[j] *= table[center + rep * 512 + codes[start + j + rep * 18 * size]]
+
+
+def _anchor_bins(pos, stop, para, quoted, wq, qpos, say, comma, kind, sents, quotes, pron, lead):
+    """Shared bin edges for the training scan and the pending-gap view."""
+    return (
+        bisect_right((5, 20, 55, 90, 130, 190, 270, 400), pos),
+        bisect_right((1, 2, 5, 11, 21), pos - stop),
+        bisect_right((1, 20, 55, 100), pos - para),
+        4 + bisect_right((1, 4, 12), wq) if quoted else 0,
+        1 + bisect_right((1, 2, 4, 8), pos - qpos) if qpos >= 0 else 0,
+        1 + bisect_right((1, 2, 5, 10), pos - say) if say >= 0 else 0,
+        1 + bisect_right((1, 2, 4, 8), pos - comma) if comma >= 0 else 0,
+        kind, min(3, sents), quotes, pron * 2 + quoted, lead + 4,
+    )
+
+
+def count_anchors(flat_arr, off_arr, first: Py_ssize_t, V: Py_ssize_t, K: Py_ssize_t,
+                  cls_slot_tok, sym_flags, pron_tok, gender_tok, say_tok, quotes_toggle):
+    """Count (anchor value, next word class) pairs over training token sequences."""
+    if cython.compiled:
+        cython.declare(sid=Py_ssize_t, i=Py_ssize_t, n=Py_ssize_t, w=Py_ssize_t, c=Py_ssize_t,
+                       pos=Py_ssize_t, stop=Py_ssize_t, para=Py_ssize_t, comma=Py_ssize_t,
+                       say=Py_ssize_t, qpos=Py_ssize_t, quoted=Py_ssize_t, wq=Py_ssize_t,
+                       sents=Py_ssize_t, ek=Py_ssize_t, pron=Py_ssize_t, lead=Py_ssize_t,
+                       sf=Py_ssize_t, pf=Py_ssize_t, ac=Py_ssize_t, bc=Py_ssize_t,
+                       asay=Py_ssize_t, bsay=Py_ssize_t, prevc=Py_ssize_t, cp=Py_ssize_t,
+                       sp=Py_ssize_t, pq=Py_ssize_t, slot=Py_ssize_t, fl=Py_ssize_t,
+                       pr=Py_ssize_t, g=Py_ssize_t, a=Py_ssize_t, v=Py_ssize_t,
+                       aqo=Py_ssize_t, aqc=Py_ssize_t, beos=Py_ssize_t, qpend=Py_ssize_t)
+    flat: cython.int[::1] = flat_arr
+    offs: cython.int[::1] = off_arr
+    cls_tok: cython.short[::1] = cls_slot_tok
+    sym: cython.uchar[::1] = sym_flags
+    pron_t: cython.uchar[::1] = pron_tok
+    gen_t: cython.uchar[::1] = gender_tok
+    say_t: cython.uchar[::1] = say_tok
+    qt: cython.uchar[::1] = quotes_toggle
+    offsets = array('i')
+    rows = 0
+    for size in ANCHOR_NVALS + (K + 1,) * CLASS_ANCHORS:
+        offsets.append(rows)
+        rows += size
+    starts: cython.int[::1] = offsets
+    counts_arr = array('q', [0]) * (rows * K)
+    cls_arr = array('q', [0]) * K
+    counts: cython.longlong[::1] = counts_arr
+    clsc: cython.longlong[::1] = cls_arr
+    n = len(offs) - 1
+    for sid in range(n):
+        pos = 0
+        stop = 0
+        para = 0
+        comma = -1
+        say = -1
+        qpos = -1
+        quoted = 0
+        wq = 0
+        sents = 0
+        ek = 0
+        pron = 0
+        lead = 0
+        sf = K
+        pf = K
+        ac = K
+        bc = K
+        asay = K
+        bsay = K
+        prevc = K
+        cp = 0
+        sp = 0
+        pq = 0
+        aqo = K
+        aqc = K
+        beos = K
+        qpend = 0
+        for i in range(offs[sid], offs[sid + 1]):
+            w = flat[i]
+            if w == SPACE:
+                if qt[i]:
+                    quoted = 1 - quoted
+                continue
+            if w >= first or w == 0:
+                if w >= first:
+                    c = cls_tok[w]
+                    clsc[c] += 1
+                    bins = _anchor_bins(pos, stop, para, quoted, wq, qpos, say, comma,
+                                        ek, sents, pq, pron, lead)
+                    values = bins + (sf, pf, ac, bc, asay, bsay, aqo, aqc, beos)
+                    for a, v in enumerate(values):
+                        counts[(starts[a] + v) * K + c] += 1
+                    slot = c
+                else:
+                    slot = K
+                if qpend:
+                    if qpend == 1:
+                        aqo = slot
+                    else:
+                        aqc = slot
+                    qpend = 0
+                if sf == K:
+                    sf = slot
+                if pf == K:
+                    pf = slot
+                if cp:
+                    ac = slot
+                    cp = 0
+                if sp:
+                    asay = slot
+                    sp = 0
+                if not quoted:
+                    pr = pron_t[w]
+                    if pr:
+                        pron = pr
+                    g = gen_t[w]
+                    if g == 1:
+                        if lead < 4:
+                            lead += 1
+                    elif g == 2:
+                        if lead > -4:
+                            lead -= 1
+                if say_t[w]:
+                    bsay = prevc
+                    sp = 1
+                    say = pos + 1
+                prevc = slot
+                if quoted:
+                    wq += 1
+                pos += 1
+            else:
+                if qt[i]:
+                    quoted = 1 - quoted
+                    if quoted:
+                        aqo = K
+                        qpend = 1
+                    else:
+                        aqc = K
+                        qpend = 2
+                fl = sym[w]
+                if fl & 8:
+                    qpos = pos
+                    if pq < 3:
+                        pq += 1
+                    if not quoted:
+                        wq = 0
+                if fl & 1:
+                    stop = pos
+                    beos = prevc
+                    if fl & 32:
+                        ek = 2
+                    elif fl & 16:
+                        ek = 3
+                    else:
+                        ek = 1
+                    sf = K
+                    if fl & 4:
+                        sents = 0
+                    else:
+                        sents += 1
+                elif fl & 4:
+                    sents = 0
+                if fl & 2:
+                    comma = pos
+                    bc = prevc
+                    cp = 1
+                if fl & 4:
+                    para = pos
+                    pf = K
+                    pq = 0
+    return counts_arr, cls_arr
+
+
+def boundary_sentb(self, prev):
+    """Sentence-age bucket at a word boundary, including a pending end-of-sentence separator."""
+    pos = self.position
+    if prev > SPACE and prev < self.first_word:
+        if self.symbols[prev][0]:
+            return 0
+    d = pos - self.stop
+    return 0 if d == 0 else (1 if d <= 3 else 2)
+
+
+def anchor_values(self, prev, q):
+    """Causal anchor values at a word boundary, virtually applying the pending separator token."""
+    K = self.K
+    pos = self.position
+    stop = self.stop
+    para = self.a_para_pos
+    comma = self.a_comma_pos
+    say = self.a_say_pos
+    qpos = self.a_quote_pos
+    wq = self.words_in_quote
+    sents = self.sents_since_nl
+    ek = self.a_last_eos_kind
+    pron = self.a_pron
+    lead = self.a_lead
+    sf = self.a_sent_first
+    pf = self.a_para_first
+    ac = self.a_after_comma
+    bc = self.a_before_comma
+    asay = self.a_after_say
+    bsay = self.a_before_say
+    pq = self.a_para_quotes
+    aqo = self.a_after_qopen
+    aqc = self.a_after_qclose
+    beos = self.a_before_eos
+    qs = 1 if q else 0
+    if prev > SPACE and prev < self.first_word:
+        sym = self.symbols[prev]
+        if sym[3]:
+            qpos = pos
+            if pq < 3:
+                pq += 1
+            if not qs:
+                wq = 0
+            if qs != (1 if self.quoted else 0):
+                if qs:
+                    aqo = K
+                else:
+                    aqc = K
+        if sym[0]:
+            stop = pos
+            beos = self.a_prev_cls
+            ek = 2 if sym[5] else (3 if sym[4] else 1)
+            sf = K
+            if sym[2]:
+                sents = 0
+            else:
+                sents += 1
+        elif sym[2]:
+            sents = 0
+        if sym[1]:
+            comma = pos
+            bc = self.a_prev_cls
+        if sym[2]:
+            para = pos
+            pf = K
+            pq = 0
+    bins = _anchor_bins(pos, stop, para, qs, wq, qpos, say, comma, ek, sents, pq, pron, lead)
+    return bins + (sf, pf, ac, bc, asay, bsay, aqo, aqc, beos)
+
+
+@cython.boundscheck(False)
+@cython.wraparound(False)
+def apply_anchor_lifts(self, factor: double[::1], avals):
+    """Multiply class factors by exp(sum_a beta[a] * lift_a[value_a][class])."""
+    if cython.compiled:
+        cython.declare(k=Py_ssize_t, a=Py_ssize_t, v=Py_ssize_t, adj=double,
+                       K=Py_ssize_t, M=Py_ssize_t, nb=Py_ssize_t)
+    if not avals:
+        return
+    beta: double[::1] = self.anchor_mix
+    if not any(beta):
+        return
+    lifts: double[::1] = self.anchor_lifts
+    off: cython.int[::1] = self.anchor_offsets
+    slots: cython.int[::1] = self.induced_classes
+    K = self.K
+    M = len(avals)
+    nb = len(beta)
+    if M > nb:
+        M = nb
+    for k in range(K):
+        adj = 0.0
+        for a in range(M):
+            v = avals[a]
+            adj += beta[a] * lifts[(off[a] + v) * K + k]
+        if adj != 0.0:
+            if adj > 6.0:
+                adj = 6.0
+            elif adj < -6.0:
+                adj = -6.0
+            factor[slots[k]] *= exp(adj)
