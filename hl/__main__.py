@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from . import cases, contrast, feedback, probes, runner, splits, trace
+from . import cases, contrast, costs, feedback, probes, runner, splits, trace
 
 
 def summary(result):
@@ -36,6 +36,17 @@ def main():
     compare.add_argument(
         "--expect-equal", action="store_true", help="require byte-for-byte identical loss rows"
     )
+    measure = commands.add_parser("measure", help="time verified warm predictions in a matching checkout")
+    measure.add_argument("run", type=Path)
+    measure.add_argument("out", type=Path, help="fresh timing report")
+    measure.add_argument("--start", type=int, default=0, help="first story index")
+    measure.add_argument("--stories", type=int, help="sample size (default up to 32)")
+    measure.add_argument("--repeats", type=int, default=3)
+    cost = commands.add_parser("costs", help="compare aligned losses and one-time delivery costs")
+    cost.add_argument("base", type=Path)
+    cost.add_argument("candidate", type=Path)
+    cost.add_argument("--bytes", type=int, help="raw text volume (default scored bytes)")
+    cost.add_argument("--measurements", nargs=2, type=Path, metavar=("BASE_JSON", "CANDIDATE_JSON"))
     replay = commands.add_parser("replay", help="restore and verify development losses")
     replay.add_argument("run", type=Path)
     replay.add_argument("--story", type=int, help="zero-based row from compare, also show difficult bytes")
@@ -86,6 +97,10 @@ def main():
             result = runner.run(args.out, args.stage, args.seed, args.smoke, args.prediction)
         elif args.action == "refit":
             result = runner.refit(args.cal, args.out)
+        elif args.action == "measure":
+            result = costs.measure(args.run, args.out, args.start, args.stories, args.repeats)
+        elif args.action == "costs":
+            result = costs.compare(args.base, args.candidate, args.bytes, args.measurements)
         elif args.action == "compare":
             a, b = [runner.read_result(p) for p in (args.base, args.candidate)]
             result = feedback.compare(a, b)
