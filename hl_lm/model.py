@@ -74,7 +74,7 @@ from ._runs import (
     fit_doc_svd,
     fit_em_topics,
     index_rows,
-    load_counts,
+    load_levels,
     mix_bytes,
     next_run,
     run_mass,
@@ -82,13 +82,16 @@ from ._runs import (
     start_pool,
     update_spectral,
 )
-from ._tables import PackedCues, pack, pack_rows
+from ._tables import PackedCueBundle, pack_cue_bundle, pack_levels
 from .interface import BaseHLLM
 
 RUNS = re.compile(rb'[A-Za-z]+|[^A-Za-z]+')
 START = (BOS,) * 6
 SKIP_PARAMS = ((4, 0.15, 100), (4, 0.17, 100), (3, 0.075, 8), (3, 0.075, 8))
-FORMAT = b"HL-LM-mix-3\0"
+FORMAT = b"HL-LM-mix-4\0"
+# Per-table KL pruning thresholds (nats/unit): ((word lex, word cls), (gap lex, gap cls)) and bytes.
+GRAM_LAM = ((0.10, 0.25), (0.04, 0.06))
+CHAR_LAM = 0.40
 BAND_S, BAND_LB, BAND_B = 6, 8, 16
 BAND_N = BAND_S * BAND_LB * BAND_B
 GATE_DIM = 27
@@ -178,8 +181,8 @@ def _classes(sequences, first, size):
     return labels
 
 
-def _grams(seqs, first, code, gap):
-    """Lower orders count distinct left extensions before pruning."""
+def _grams(seqs, first, code, gap, lam):
+    """Build full Kneser-Ney tree and prune whole rows bottom-up with residual count transfer."""
     counts = Counter()
     for seq in seqs:
         h = START
@@ -188,21 +191,82 @@ def _grams(seqs, first, code, gap):
                 counts[h + (code[w],)] += 1
             if w != SPACE:
                 h = h[1:] + (code[w],)
-    tables = {}
+    levels = [None] * (len(START) + 1)
     for n in range(len(START), 0, -1):
-        back = Counter()
         rows = defaultdict(dict)
+        back = Counter()
         for key, c in counts.items():
+            rows[key[:-1]][key[-1]] = c
             back[key[1:]] += 1
-            if c > 1 or n < 5:
-                rows[key[:-1]][key[-1]] = c
-        cutoff = 4 if gap and n >= 2 else 1 + (n >= 4)
-        for h in sorted(rows):
-            if sum(rows[h].values()) >= cutoff:
-                tables[h] = dict(sorted(rows[h].items()))
+        levels[n] = dict(rows)
         counts = back
     total = sum(counts.values())
     prior = {w: c / total for (w,), c in counts.items()}
+
+    stats = [None] * len(START)
+    for n in range(1, len(START)):
+        st = {}
+        for h, row in levels[n].items():
+            tot = 0
+            resv = 0.0
+            for c in row.values():
+                tot += c
+                resv += 0.78 if c == 1 else (1.15 if c == 2 else 1.4)
+            inv_t = 1.0 / tot
+            st[h] = (inv_t, resv * inv_t)
+        stats[n] = st
+
+    tables = {}
+    res_add = {}
+    for n in range(len(START), 0, -1):
+        next_add = defaultdict(dict) if n > 1 else None
+        for h, src_row in levels[n].items():
+            add_row = res_add.get(h)
+            res_row = ({w: c + add_row.get(w, 0) for w, c in src_row.items()}
+                       if add_row else src_row)
+            n_res = 0
+            r_res = 0.0
+            for r in res_row.values():
+                n_res += r
+                r_res += 0.78 if r == 1 else (1.15 if r == 2 else 1.4)
+            inv_n = 1.0 / n_res
+            esc_h = r_res * inv_n
+            chain = []
+            for k in range(1, n):
+                anc = h[n - k:]
+                arow = levels[k].get(anc)
+                if arow is not None:
+                    inv_t, esc = stats[k][anc]
+                    chain.append((arow, inv_t, esc))
+            kl_sum = 0.0
+            l_seen = 0.0
+            for w, r in res_row.items():
+                d = 0.78 if r == 1 else (1.15 if r == 2 else 1.4)
+                p = prior.get(w, 1e-12)
+                for arow, inv_t, esc in chain:
+                    ca = arow.get(w, 0)
+                    if ca:
+                        da = 0.78 if ca == 1 else (1.15 if ca == 2 else 1.4)
+                        p = p * esc + (ca - da) * inv_t
+                    else:
+                        p = p * esc
+                if p < 1e-12:
+                    p = 1e-12
+                q_w = (r - d) * inv_n + esc_h * p
+                kl_sum += q_w * log(q_w / p)
+                l_seen += p
+            if l_seen < 1.0 and esc_h > 0.0:
+                kl_sum += esc_h * (1.0 - l_seen) * log(esc_h)
+            if n_res * kl_sum >= lam * (2.0 + len(res_row)):
+                tables[h] = dict(sorted(res_row.items()))
+            elif next_add is not None:
+                parent = h[1:]
+                for w, r in res_row.items():
+                    if r > 1:
+                        pd = next_add[parent]
+                        pd[w] = pd.get(w, 0) + (r - 1)
+        levels[n] = None
+        res_add = next_add or {}
     return tables, prior
 
 
@@ -459,8 +523,9 @@ def _fit(stories):
                  for w in range(len(tokens))] for inside, p in enumerate((1 - q, q))]
     models = []
     for gap, active in enumerate((range(first, len(tokens)), range(SPACE, first))):
-        lex, uni = _grams(seqs, first, alias, gap)
-        cls, prior = _grams(seqs, first, groups, gap)
+        lam_lex, lam_cls = GRAM_LAM[gap]
+        lex, uni = _grams(seqs, first, alias, gap, lam_lex)
+        cls, prior = _grams(seqs, first, groups, gap, lam_cls)
         marg = Counter()
         for w in active:
             marg[groups[w]] += uni.get(w, 0)
@@ -490,8 +555,73 @@ def _fit(stories):
                 if row[b] > 1:
                     break
             h = (h + bytes([b]))[-8:]
-    byte_table = {h: dict(sorted(row.items())) for h, row in sorted(chars.items())
-                  if len(h) <= 5 or sum(row.values()) > 1}
+    levels = [{} for _ in range(9)]
+    for h, row in chars.items():
+        levels[len(h)][h] = row
+    del chars
+    d_char = 1.5
+    cstats = [None] * 8
+    for n in range(8):
+        st = {}
+        for h, row in levels[n].items():
+            tot = sum(row.values())
+            w = len(row)
+            inv_d = 1.0 / (tot + d_char * w)
+            st[h] = (inv_d, d_char * w * inv_d)
+        cstats[n] = st
+    row0 = levels[0].get(b'', {})
+    if row0:
+        inv0, esc0 = cstats[0][b'']
+        p0 = [row0.get(b, 0) * inv0 + esc0 * (1.0 / 256.0) for b in range(256)]
+    else:
+        p0 = [1.0 / 256.0] * 256
+    byte_table = {}
+    res_add = {}
+    for n in range(8, 0, -1):
+        next_add = defaultdict(dict)
+        for h, src_row in levels[n].items():
+            add_row = res_add.get(h)
+            res_row = ({b: c + add_row.get(b, 0) for b, c in src_row.items()}
+                       if add_row else src_row)
+            n_res = sum(res_row.values())
+            w_res = len(res_row)
+            inv_d = 1.0 / (n_res + d_char * w_res)
+            esc_h = d_char * w_res * inv_d
+            chain = []
+            for k in range(1, n):
+                anc = h[n - k:]
+                arow = levels[k].get(anc)
+                if arow is not None:
+                    inv_dk, esck = cstats[k][anc]
+                    chain.append((arow, inv_dk, esck))
+            kl_sum = 0.0
+            l_seen = 0.0
+            for b, r in res_row.items():
+                p = p0[b]
+                for arow, inv_dk, esck in chain:
+                    ca = arow.get(b, 0)
+                    p = p * esck + (ca * inv_dk if ca else 0.0)
+                if p < 1e-11:
+                    p = 1e-11
+                q_b = r * inv_d + esc_h * p
+                kl_sum += q_b * log(q_b / p)
+                l_seen += p
+            if l_seen < 1.0 and esc_h > 0.0:
+                kl_sum += esc_h * (1.0 - l_seen) * log(esc_h)
+            if n_res * kl_sum >= CHAR_LAM * (2.0 + w_res):
+                byte_table[h] = dict(sorted(res_row.items()))
+            else:
+                parent = h[1:]
+                for b, r in res_row.items():
+                    if r > 1:
+                        pd = next_add[parent]
+                        pd[b] = pd.get(b, 0) + (r - 1)
+        levels[n] = None
+        res_add = next_add
+    if row0:
+        add0 = res_add.get(b'')
+        byte_table[b''] = ({b: c + add0.get(b, 0) for b, c in sorted(row0.items())}
+                           if add0 else dict(sorted(row0.items())))
     tables = [topics, *bands, *skips]
     return (tokens, groups, alias, names, register, burst, doc_rates, gap_aux, spectral,
             slot_pack, name_pack, nbr, aodds_info, anchor_info, tables, models, byte_table)
@@ -518,17 +648,19 @@ class HLLM(BaseHLLM):
             byte_mixer, copy_table, events = pilot._fit_bytes(order[run_end:byte_end])
             analogy = _fit_analogy(events)
             mixers = pilot.word_mixer, pilot.gap_mixer, byte_mixer, copy_table, analogy
-            # The gate sees the word mixer without copy or analogy. Fit the
-            # probability table on later stories, with all corrections active.
+            # Fit repeat gate with analogy active (matching inference order),
+            # then fit the probability band table on the remaining held-out slice.
+            band = bytes(BAND_N)
+            pilot._install(pilot.state, (*mixers, pilot.gate, band))
             gate_end = min(run_end + 768, len(order))
             gate = pilot._calibrate_words(order[run_end:gate_end], band=False)
             band_start = max(gate_end, byte_end)
-            band = bytes(BAND_N)
             if band_start < len(order):
                 pilot._install(pilot.state, (*mixers, gate, band))
                 band = pilot._calibrate_words(order[band_start:band_start + BAND_SAMPLE], band=True)
             mixers = (*mixers, gate, band)
             del pilot
+        self._saved_blobs = None
         self._install(_fit(stories), mixers)
 
     def _calibrate_words(self, stories, band):
@@ -652,16 +784,29 @@ class HLLM(BaseHLLM):
                     q0 += share
                 else:
                     q1 += share
+        if p == 0.0 and q0 == 0.0 and q1 == 0.0:
+            return
         self.copy_fit.append((bucket, p, q0, q1))
 
     def save(self, path):
         path.parent.mkdir(parents=True, exist_ok=True)
         *meta, tables, models, chars = self.state
-        rows = [pack_rows(t) for t in tables]
-        packed = [(first, pack(lex), pack(cls), *rest) for first, lex, cls, *rest in models]
+        saved = getattr(self, "_saved_blobs", None)
+        if saved is not None:
+            lex_blob, cls_blob, char_blob, cue_blob = saved
+        else:
+            cue_blob = (tables.blob if isinstance(tables, PackedCueBundle)
+                        else pack_cue_bundle(tables))
+            lex_blob = pack_levels((models[0][1], models[1][1]), len(START), 8, is_bytes=False)
+            cls_blob = pack_levels((models[0][2], models[1][2]), len(START), 8, is_bytes=False)
+            char_blob = pack_levels((chars,), 8, 16, is_bytes=True)
+        model_meta = [(first, *rest) for first, _, _, *rest in models]
         mixers = (self.word_mixer, self.gap_mixer, self.byte_mixer,
                   self.copy_table, self.analogy_w, self.gate, self.band_payload)
-        payload = pickle.dumps((mixers, *meta, rows, packed, pack(chars)), protocol=5)
+        payload = pickle.dumps(
+            (mixers, *meta, cue_blob, model_meta, lex_blob, cls_blob, char_blob),
+            protocol=5,
+        )
         path.write_bytes(FORMAT + lzma.compress(payload, preset=6))
 
     @classmethod
@@ -671,10 +816,17 @@ class HLLM(BaseHLLM):
         if not raw.startswith(FORMAT):
             raise ValueError("Incompatible artifact. Run scripts/generate.py with --retrain.")
         model = cls()
-        mixers, *meta, rows, packed, chars = pickle.loads(lzma.decompress(raw[len(FORMAT):]))
-        models = [(first, load_counts(lex), load_counts(cls), *rest) for first, lex, cls, *rest in packed]
-        tables = [PackedCues(row) for row in rows]
-        model._install((*meta, tables, models, load_counts(chars, bytes)), mixers)
+        (mixers, *meta, cue_blob, model_meta,
+         lex_blob, cls_blob, char_blob) = pickle.loads(lzma.decompress(raw[len(FORMAT):]))
+        lex0, lex1 = load_levels(lex_blob)
+        cls0, cls1 = load_levels(cls_blob)
+        (chars,) = load_levels(char_blob)
+        models = [
+            (model_meta[0][0], lex0, cls0, *model_meta[0][1:]),
+            (model_meta[1][0], lex1, cls1, *model_meta[1][1:]),
+        ]
+        model._saved_blobs = (lex_blob, cls_blob, char_blob, cue_blob)
+        model._install((*meta, PackedCueBundle(cue_blob), models, chars), mixers)
         return model
 
     def _install(self, state, mixers=None):
@@ -716,7 +868,7 @@ class HLLM(BaseHLLM):
         self.state = state
         (tokens, self.groups, self.alias, names, self.register, self.burst,
          doc_rates, gap_aux, spectral, slot_pack, name_pack, nbr, aodds_info, anchor_info, tables, models, self.chars) = state
-        topics, near, far, *skips = tables
+        topics, near, far, *skips = tables.unpack() if isinstance(tables, PackedCueBundle) else tables
         self.ids = {w: i for i, w in enumerate(tokens)}
         total = sum(names.values())
         self.class_count = max(self.groups) + 1
